@@ -6,9 +6,12 @@ $ApiUrl = "https://api.github.com/repos/$Repository/releases/latest"
 $InstallRoot = Join-Path $env:LOCALAPPDATA 'Programs\NOTCH'
 $UserBin = Join-Path $env:USERPROFILE '.local\bin'
 $NotchLauncherPath = Join-Path $UserBin 'notch.cmd'
+$FreshInstall = $false
 $TemporaryRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("shiori-install-" + [guid]::NewGuid().ToString('N'))
 $NewEnvironment = $null
 $Activated = $false
+$LockStream = $null
+$LockAcquired = $false
 $ShioriLauncherTemp = $null
 $CurrentTemp = $null
 
@@ -50,10 +53,43 @@ try {
     if (-not $IsWindows -and $env:OS -ne 'Windows_NT') {
         Stop-Install 'install.ps1 is for Windows. Use install.sh on macOS or Linux.'
     }
+    $installRootItem = Get-Item -LiteralPath $InstallRoot -Force -ErrorAction SilentlyContinue
+    if ($installRootItem -and ($installRootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Stop-Install "$InstallRoot is a link or reparse point; refusing to modify it."
+    }
+    $LockParent = Split-Path -Parent $InstallRoot
+    New-Item -ItemType Directory -Path $LockParent -Force | Out-Null
+    $LockPath = Join-Path $LockParent 'notch.install.lock'
+    $lockItem = Get-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+    if ($lockItem -and ($lockItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Stop-Install "$LockPath is a link or reparse point; refusing to use it."
+    }
+    try {
+        $LockStream = [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+        if ($LockStream.Length -eq 0) { $LockStream.SetLength(1); $LockStream.Flush() }
+        try {
+            $LockStream.Lock(0, 1)
+            $LockAcquired = $true
+        } catch [IO.IOException] {
+            Stop-Install 'another SHIORI installation or update is in progress; wait for it to finish and retry.'
+        }
+    } catch {
+        if ($_.Exception.Message -like 'SHIORI installer:*') { throw }
+        Stop-Install "could not acquire the SHIORI installation lock: $($_.Exception.Message)"
+    }
+    # Classify after locking so a waiting installer sees the installation
+    # completed by the process that held the lock before it.
+    $existingInstallRoot = Get-Item -LiteralPath $InstallRoot -Force -ErrorAction SilentlyContinue
+    $existingShioriLauncher = Get-Item -LiteralPath (Join-Path $UserBin 'shiori.cmd') -Force -ErrorAction SilentlyContinue
+    $FreshInstall = -not $existingInstallRoot -and -not $existingShioriLauncher -and -not (Get-Command shiori -ErrorAction SilentlyContinue)
     $Python = Get-CompatiblePython
     Invoke-ShioriPython -Python $Python -Arguments @('-c', 'import sqlite3; c=sqlite3.connect(":memory:"); c.execute("CREATE VIRTUAL TABLE temp.shiori_fts_check USING fts5(value)"); c.close()')
 
     $ShioriLauncherPath = Join-Path $UserBin 'shiori.cmd'
+    $launcherItem = Get-Item -LiteralPath $ShioriLauncherPath -Force -ErrorAction SilentlyContinue
+    if ($launcherItem -and ($launcherItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Stop-Install "$ShioriLauncherPath is a link or reparse point; refusing to replace it."
+    }
     if (Test-Path $ShioriLauncherPath) {
         $content = Get-Content -Raw -ErrorAction Stop $ShioriLauncherPath
         if ($content -notmatch 'SHIORI-MANAGED-LAUNCHER v1') {
@@ -64,7 +100,7 @@ try {
     Write-Host 'Checking the latest stable SHIORI release...'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     try {
-        $release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'SHIORI-Installer' }
+        $release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'SHIORI-Installer' } -TimeoutSec 30
     } catch {
         if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
             Stop-Install 'no stable GitHub release is published yet; publish a stable release with the documented source archive and SHA256SUMS assets, then retry.'
@@ -78,6 +114,11 @@ try {
     $ReleaseTag = [string]$release.tag_name
     $ReleaseVersion = $ReleaseTag -replace '^v', ''
     $ArchiveName = "shiori-$ReleaseVersion.tar.gz"
+    $archiveAssets = @($release.assets | Where-Object { [string]$_.name -ceq $ArchiveName })
+    $checksumAssets = @($release.assets | Where-Object { [string]$_.name -ceq 'SHA256SUMS' })
+    if ($archiveAssets.Count -ne 1 -or $checksumAssets.Count -ne 1) {
+        Stop-Install 'release must contain exactly one source archive and one SHA256SUMS asset.'
+    }
     $assets = @{}
     foreach ($asset in $release.assets) { $assets[[string]$asset.name] = [string]$asset.browser_download_url }
     if (-not $assets.ContainsKey($ArchiveName) -or -not $assets.ContainsKey('SHA256SUMS')) {
@@ -95,10 +136,13 @@ try {
     $SumsPath = Join-Path $TemporaryRoot 'SHA256SUMS'
     Write-Host "Downloading SHIORI $ReleaseVersion..."
     try {
-        Invoke-WebRequest -Uri $ArchiveUrl -OutFile $ArchivePath -UseBasicParsing
-        Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsPath -UseBasicParsing
+        Invoke-WebRequest -Uri $ArchiveUrl -OutFile $ArchivePath -UseBasicParsing -TimeoutSec 300
+        Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsPath -UseBasicParsing -TimeoutSec 60
     } catch {
         Stop-Install 'download failed. Check your network connection and retry.'
+    }
+    if ((Get-Item -LiteralPath $ArchivePath).Length -gt 128MB -or (Get-Item -LiteralPath $SumsPath).Length -gt 4MB) {
+        Stop-Install 'release download exceeds the installer size limits.'
     }
 
     $sumLines = @(Get-Content -LiteralPath $SumsPath)
@@ -118,12 +162,24 @@ root = f"shiori-{version}"
 try:
     with tarfile.open(archive, "r:gz") as source:
         members = source.getmembers()
+        if len(members) > 10000 or sum(member.size for member in members) > 256 * 1024 * 1024:
+            raise ValueError("source archive exceeds safe size or entry limits")
+        seen = set()
         for member in members:
             path = PurePosixPath(member.name)
-            if "\\" in member.name or path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != root:
+            normalized = path.as_posix().rstrip("/")
+            if ("\\" in member.name or path.is_absolute() or ".." in path.parts or "." in path.parts
+                    or not path.parts or path.parts[0] != root or member.name.rstrip("/") != normalized or normalized in seen):
                 raise ValueError("source archive contains an unexpected path")
-            if member.issym() or member.islnk():
-                raise ValueError("source archive contains an unexpected link")
+            seen.add(normalized)
+            if not (member.isfile() or member.isdir()):
+                raise ValueError("source archive contains a link or special entry")
+        file_paths = {item.name.rstrip("/") for item in members if item.isfile()}
+        for file_path in file_paths:
+            if any(parent.as_posix() in file_paths for parent in PurePosixPath(file_path).parents):
+                raise ValueError("source archive contains conflicting file paths")
+            if any(path.startswith(file_path + "/") for path in seen):
+                raise ValueError("source archive contains conflicting file paths")
         files = {item.name: item for item in members if item.isfile()}
         init = source.extractfile(files[f"{root}/shiori/__init__.py"]).read().decode("utf-8")
         project_text = source.extractfile(files[f"{root}/pyproject.toml"]).read().decode("utf-8")
@@ -135,6 +191,15 @@ try:
         raise ValueError("source archive package name is not SHIORI")
     if project.get("project", {}).get("requires-python") != ">=3.11":
         raise ValueError("source archive Python requirement differs from the installer requirement")
+    project_data = project.get("project", {})
+    if project_data.get("dependencies") != ["textual>=0.58,<2", "typer>=0.15,<0.16"]:
+        raise ValueError("source archive declares unexpected runtime dependencies")
+    if project_data.get("scripts") != {"shiori": "shiori.main:main"} or project_data.get("dynamic") != ["version"]:
+        raise ValueError("source archive declares unexpected CLI or version metadata")
+    if project.get("build-system", {}).get("build-backend") != "setuptools.build_meta" or project.get("build-system", {}).get("requires") != ["setuptools==80.9.0"]:
+        raise ValueError("source archive uses an unrecognized Python build backend")
+    if f"{root}/setup.py" in files:
+        raise ValueError("source archive contains an executable setup.py")
 except Exception as error:
     print(f"SHIORI installer: release validation failed: {error}", file=sys.stderr)
     raise SystemExit(1)
@@ -145,8 +210,14 @@ except Exception as error:
     $NewEnvironment = Join-Path (Join-Path $InstallRoot 'versions') "venv-$ReleaseVersion-$runId"
     $currentFile = Join-Path $InstallRoot 'current.txt'
     $currentTemp = Join-Path $InstallRoot ".current-$runId.tmp"
+    $previousPointer = $null
+    $previousVersion = $null
     if (Test-Path $InstallRoot) {
         $managedMarker = Join-Path $InstallRoot '.notch-managed'
+        $markerItem = Get-Item -LiteralPath $managedMarker -Force -ErrorAction SilentlyContinue
+        if ($markerItem -and ($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Stop-Install "$managedMarker is a link or reparse point; refusing to modify it."
+        }
         if (Test-Path $managedMarker) {
             $marker = (Get-Content -Raw -LiteralPath $managedMarker).Trim()
             if ($marker -cne "$Repository managed-install-v1" -and $marker -cne 'ankush-exe/notch managed-install-v1') {
@@ -156,14 +227,25 @@ except Exception as error:
             Stop-Install "$InstallRoot already contains files and is not managed by this installer; move it aside before installing SHIORI."
         }
     }
-    if (Test-Path $currentFile) {
-        $currentItem = Get-Item -LiteralPath $currentFile -Force
+    $currentItem = Get-Item -LiteralPath $currentFile -Force -ErrorAction SilentlyContinue
+    if ($currentItem) {
         if ($currentItem.PSIsContainer -or ($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             Stop-Install "$currentFile is not a regular application version pointer; refusing to replace it."
         }
+        $previousPointer = (Get-Content -Raw -LiteralPath $currentFile).Trim()
+        if ($previousPointer -notmatch '^venv-[A-Za-z0-9.+_-]+$') { Stop-Install "$currentFile contains an invalid version pointer; refusing to replace it." }
+        $previousExecutable = Join-Path (Join-Path (Join-Path $InstallRoot 'versions') $previousPointer) 'Scripts\shiori.exe'
+        if (-not (Test-Path $previousExecutable -PathType Leaf)) {
+            $previousExecutable = Join-Path (Join-Path (Join-Path $InstallRoot 'versions') $previousPointer) 'Scripts\notch.exe'
+        }
+        if (-not (Test-Path $previousExecutable -PathType Leaf)) { Stop-Install 'the current managed environment is incomplete; refusing to replace it.' }
+        $previousOutput = & $previousExecutable --version
+        if ($LASTEXITCODE -ne 0 -or (($previousOutput | Select-Object -First 1) -join '').Trim() -notmatch '^(shiori|notch) [0-9]+\.[0-9]+\.[0-9]+$') {
+            Stop-Install 'the current managed environment failed its version check; refusing to replace it.'
+        }
+        $previousVersion = (($previousOutput | Select-Object -First 1) -join '').Trim()
     }
     New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $InstallRoot '.notch-managed') -Value "$Repository managed-install-v1" -Encoding ASCII
     New-Item -ItemType Directory -Path (Join-Path $InstallRoot 'versions') -Force | Out-Null
     New-Item -ItemType Directory -Path $NewEnvironment -Force | Out-Null
     Write-Host 'Creating an isolated Python environment...'
@@ -194,16 +276,50 @@ if not defined NOTCH_VERSION (
 '@ | Set-Content -LiteralPath $ShioriLauncherTemp -Encoding ASCII
     $pointerName = Split-Path -Leaf $NewEnvironment
     Set-Content -LiteralPath $currentTemp -Value $pointerName -Encoding ASCII
+    if (Test-Path $ShioriLauncherPath) {
+        [IO.File]::Replace($ShioriLauncherTemp, $ShioriLauncherPath, $null)
+    } else {
+        [IO.File]::Move($ShioriLauncherTemp, $ShioriLauncherPath)
+    }
     if (Test-Path $currentFile) {
         [IO.File]::Replace($currentTemp, $currentFile, $null)
     } else {
         [IO.File]::Move($currentTemp, $currentFile)
     }
     $Activated = $true
-    Move-Item -LiteralPath $ShioriLauncherTemp -Destination $ShioriLauncherPath -Force
+    $verificationError = $null
+    try {
+        $actualVersion = (& $ShioriLauncherPath --version | Select-Object -First 1) -join ''
+        if ($LASTEXITCODE -ne 0 -or $actualVersion.Trim() -cne "shiori $ReleaseVersion") { throw 'version check failed' }
+        & $ShioriLauncherPath --help *> $null
+        if ($LASTEXITCODE -ne 0) { throw 'CLI health check failed' }
+    } catch { $verificationError = $_ }
+    if ($verificationError) {
+        if ($null -ne $previousPointer) {
+            try {
+                Set-Content -LiteralPath $currentTemp -Value $previousPointer -Encoding ASCII
+                [IO.File]::Replace($currentTemp, $currentFile, $null)
+                if ($previousExecutable -match '\\notch\.exe$') {
+                    $restored = (& $previousExecutable --version | Select-Object -First 1) -join ''
+                } else {
+                    $restored = (& $ShioriLauncherPath --version | Select-Object -First 1) -join ''
+                }
+                if ($LASTEXITCODE -ne 0 -or $restored.Trim() -cne $previousVersion) { throw 'the old version did not verify' }
+            } catch { Stop-Install "activation failed ($verificationError); rollback could not be verified: $_" }
+            if ($previousExecutable -match '\\notch\.exe$' -and -not $existingShioriLauncher) {
+                Remove-Item -LiteralPath $ShioriLauncherPath -Force -ErrorAction SilentlyContinue
+            }
+            Stop-Install "activation failed ($verificationError); previous version was restored and verified."
+        }
+        Remove-Item -LiteralPath $currentFile, $ShioriLauncherPath -Force -ErrorAction Stop
+        if ((Test-Path $currentFile) -or (Test-Path $ShioriLauncherPath)) { Stop-Install 'fresh activation cleanup could not be verified.' }
+        Stop-Install "fresh installation verification failed ($verificationError); activation was removed."
+    }
+    Set-Content -LiteralPath (Join-Path $InstallRoot '.notch-managed') -Value "$Repository managed-install-v1" -Encoding ASCII
     if (Test-Path $NotchLauncherPath) {
+        $notchItem = Get-Item -LiteralPath $NotchLauncherPath -Force
         $notchLauncher = Get-Content -Raw -LiteralPath $NotchLauncherPath
-        if ($notchLauncher -match '(?m)^rem NOTCH-MANAGED-LAUNCHER v1\s*$') {
+        if (-not ($notchItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $notchLauncher -match '(?m)^rem NOTCH-MANAGED-LAUNCHER v1\s*$') {
             Remove-Item -LiteralPath $NotchLauncherPath -Force
         }
     }
@@ -214,8 +330,14 @@ if not defined NOTCH_VERSION (
         [Environment]::SetEnvironmentVariable('Path', (($pathEntries + $UserBin) -join ';'), 'User')
         Write-Host "Added $UserBin to your user PATH. Open a new terminal to use the shiori command."
     }
-    Write-Host "SHIORI $ReleaseVersion is installed. Open a new terminal and run: shiori"
-    Write-Host 'Your notes and database were not changed; existing NOTCH data remains in use.'
+    $color = $false
+    if (-not $env:NO_COLOR -and [Environment]::UserInteractive) {
+        try { $color = $Host.UI.SupportsVirtualTerminal } catch { $color = $false }
+    }
+    if ($color) { Write-Host "`n✓ SHIORI installed successfully!`n" -ForegroundColor Green } else { Write-Host "`n✓ SHIORI installed successfully!`n" }
+    Write-Host "栞 SHIORI`nYour thoughts. Never lost.`n`nGet started`n  shiori`n`nUseful commands`n  shiori --help`n  shiori add `"My first note`"`n  shiori list`n  shiori update"
+    if ($FreshInstall) { Write-Host "`nEnjoying SHIORI?`nGive the project a star on GitHub. It helps SHIORI grow.`nhttps://github.com/ankush-exe/shiori" }
+    Write-Host "`nBuilt with care. Made for your thoughts.`n`nYour notes and database were not changed."
 } catch {
     if ($_.Exception.Message -like 'SHIORI installer:*') { [Console]::Error.WriteLine($_.Exception.Message) }
     else { [Console]::Error.WriteLine("SHIORI installer: $($_.Exception.Message)") }
@@ -223,6 +345,9 @@ if not defined NOTCH_VERSION (
 } finally {
     if (-not $Activated -and $NewEnvironment -and (Test-Path $NewEnvironment)) {
         Remove-Item -LiteralPath $NewEnvironment -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($LockAcquired -and -not $Activated -and $FreshInstall -and (Test-Path $ShioriLauncherPath)) {
+        Remove-Item -LiteralPath $ShioriLauncherPath -Force -ErrorAction SilentlyContinue
     }
     if ($ShioriLauncherTemp -and (Test-Path $ShioriLauncherTemp)) {
         Remove-Item -LiteralPath $ShioriLauncherTemp -Force -ErrorAction SilentlyContinue
@@ -232,5 +357,11 @@ if not defined NOTCH_VERSION (
     }
     if (Test-Path $TemporaryRoot) {
         Remove-Item -LiteralPath $TemporaryRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($LockStream) {
+        if ($LockAcquired) {
+            try { $LockStream.Unlock(0, 1) } catch { }
+        }
+        $LockStream.Dispose()
     }
 }

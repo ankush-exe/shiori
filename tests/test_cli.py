@@ -1,6 +1,7 @@
 from typer.testing import CliRunner
 
 from shiori.cli.commands import app
+from shiori.cli import commands
 
 
 def test_cli_capture_search_pin_open_export_and_delete(db, tmp_path):
@@ -47,7 +48,19 @@ def test_cli_organization_filters_edit_and_bulk_export(db, tmp_path):
 def test_cli_version():
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "shiori 0.3.0" in result.output
+    assert "shiori 0.4.0" in result.output
+
+
+def test_update_command_options(monkeypatch):
+    calls = []
+    monkeypatch.setattr(commands, "run_update", lambda **kwargs: calls.append(kwargs) or "check result")
+    runner = CliRunner()
+    checked = runner.invoke(app, ["update", "--check"])
+    assert checked.exit_code == 0 and checked.output.strip() == "check result"
+    assert calls[-1]["check"] is True and calls[-1]["yes"] is False
+    automatic = runner.invoke(app, ["update", "--yes"])
+    assert automatic.exit_code == 0
+    assert calls[-1]["yes"] is True and callable(calls[-1]["confirm"])
 
 
 def test_global_database_option_applies_to_subcommands(db):
