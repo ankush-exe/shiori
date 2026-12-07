@@ -15,6 +15,7 @@ from shiori.core.organization import add_tag, list_collections, list_tags, remov
 from shiori.core.search import search_notes
 from shiori.core.tree import create_folder, descendants
 from shiori.db.database import get_database
+from shiori.updater import UpdateError, run_update
 
 app = typer.Typer(help="Your thoughts. Never lost.", no_args_is_help=False, add_completion=True)
 
@@ -76,6 +77,22 @@ def add(ctx: typer.Context, text: str | None = typer.Argument(None, help="Quick-
         note = create_note(resolved_title, resolved_content, db=database, tags=tag, collection=collection, parent_id=parent)
         typer.echo(f"Created {_render(get_note(note.id, db=database))}")
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        _fail(exc)
+
+
+@app.command()
+def update(check: bool = typer.Option(False, "--check", help="Check for updates without downloading or installing."),
+           yes: bool = typer.Option(False, "--yes", "-y", help="Confirm an available update automatically.")) -> None:
+    """Update an official installer-managed SHIORI installation."""
+    try:
+        def confirm(prompt: str) -> bool:
+            if not sys.stdin.isatty():
+                raise UpdateError("interactive confirmation requires a terminal; rerun with --yes to approve the update")
+            return typer.confirm(prompt, default=False)
+
+        message = run_update(check=check, yes=yes, confirm=confirm)
+        typer.echo(message)
+    except (UpdateError, OSError) as exc:
         _fail(exc)
 
 
