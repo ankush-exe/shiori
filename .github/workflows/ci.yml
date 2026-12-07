@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-15, macos-15-intel, ubuntu-24.04, windows-2022]
         python-version: ["3.11", "3.12", "3.13"]
 
     steps:
@@ -30,3 +30,80 @@ jobs:
         run: python -m pytest
       - name: Build source and wheel distributions
         run: python -m build --no-isolation --sdist --wheel
+
+  windows-powershell-51:
+    name: Windows / PowerShell 5.1
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install development dependencies
+        shell: powershell
+        run: python -m pip install --disable-pip-version-check -c requirements-dev.lock build setuptools -e ".[dev]"
+      - name: Run tests
+        shell: powershell
+        run: python -m pytest -q
+      - name: Install and update SHIORI in a disposable Windows profile
+        shell: powershell
+        run: .\tests\installer_windows_smoke.ps1
+      - name: Build source and wheel distributions
+        shell: powershell
+        run: python -m build --no-isolation --sdist --wheel
+
+  windows-powershell-7:
+    name: Windows / PowerShell 7
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install development dependencies
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check -c requirements-dev.lock build setuptools -e ".[dev]"
+      - name: Run tests
+        shell: pwsh
+        run: python -m pytest -q
+      - name: Install and update SHIORI in a disposable Windows profile
+        shell: pwsh
+        run: .\tests\installer_windows_smoke.ps1
+      - name: Build source and wheel distributions
+        shell: pwsh
+        run: python -m build --no-isolation --sdist --wheel
+
+  linux-installer-smoke:
+    name: Linux installer / ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu LTS
+            image: ubuntu:noble-20261120.1
+            target: ubuntu
+          - name: Debian stable
+            image: debian:13.8
+            target: debian
+          - name: Fedora
+            image: fedora:45
+            target: fedora
+          - name: Arch Linux
+            image: archlinux/archlinux:base-20261206.0.635158
+            target: arch
+          - name: Linux Mint
+            image: linuxmintd/mint22.3-amd64@sha256:304bbf7ec2a61252962c5210467d231a141661490e8962f52fd4df7688370369
+            target: mint
+          - name: Alpine Linux
+            image: alpine:3.22.8
+            target: alpine
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install, verify, and update in a clean distribution container
+        run: >-
+          docker run --rm
+          --volume "${{ github.workspace }}:/workspace:ro"
+          --entrypoint /bin/sh
+          "${{ matrix.image }}"
+          /workspace/tests/installer_linux_smoke.sh /workspace "${{ matrix.target }}"

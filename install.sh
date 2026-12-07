@@ -196,15 +196,74 @@ fi
 
 printf 'Checking the latest stable SHIORI release…\n'
 release_json="$temporary_dir/release.json"
-if ! http_status=$(curl --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 1 --connect-timeout 15 --max-time 30 --output "$release_json" --write-out '%{http_code}' "$release_api"); then
-    fail "could not contact GitHub; check your network connection and try again"
-fi
+api_headers="$temporary_dir/api-headers.txt"
+http_status=$(curl --silent --show-error --max-redirs 0 --proto '=https' --connect-timeout 15 --max-time 30 --max-filesize 2097152 --header 'Accept: application/vnd.github+json' --user-agent 'SHIORI-Installer' --dump-header "$api_headers" --output "$release_json" --write-out '%{http_code}' "$release_api" 2>/dev/null) || http_status=000
+fallback_reason=""
 case "$http_status" in
     200) ;;
     404) fail "no stable GitHub release is published yet; publish a stable release with the documented source archive and SHA256SUMS assets, then retry" ;;
-    403) fail "GitHub rate-limited the release lookup; wait a few minutes and retry" ;;
+    403|429)
+        rate_state=$("$python_bin" - "$api_headers" "$release_json" "$http_status" <<'PY'
+import sys
+headers_path, body_path, status = sys.argv[1:]
+headers = open(headers_path, errors="replace").read().lower() if __import__('os').path.exists(headers_path) else ""
+body = open(body_path, errors="replace").read(65536).lower() if __import__('os').path.exists(body_path) else ""
+if status == "429" or "x-ratelimit-remaining: 0" in headers or "retry-after:" in headers or "rate limit" in body or "secondary rate" in body:
+    guidance = next((line.split(":", 1)[1].strip() for line in headers.splitlines()
+                     if line.startswith("retry-after:") or line.startswith("x-ratelimit-reset:")), "")
+    print("limited\t" + guidance)
+else:
+    print("unrelated")
+PY
+)
+        case "$rate_state" in
+            limited*)
+                retry_guidance=${rate_state#limited}
+                retry_guidance=${retry_guidance#?}
+                fallback_reason="GitHub API rate limit reached"
+                [ -z "$retry_guidance" ] || fallback_reason="$fallback_reason (retry guidance: $retry_guidance)"
+                ;;
+            *) fail "GitHub returned HTTP 403 without a rate-limit indication; check repository access and retry" ;;
+        esac ;;
+    000) fallback_reason="GitHub API could not be reached" ;;
+    5??) fallback_reason="GitHub API is unavailable (HTTP $http_status)" ;;
     *) fail "GitHub release lookup returned HTTP $http_status" ;;
 esac
+
+if [ -n "$fallback_reason" ]; then
+    printf 'GitHub API unavailable or rate-limited; resolving the official latest-release page…\n'
+    page_url="https://github.com/$repository/releases/latest"
+    page_result=$(curl --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 --output /dev/null --write-out '%{http_code}\t%{url_effective}' "$page_url" 2>/dev/null) || fail "$fallback_reason; the official GitHub release page could not be reached"
+    if ! "$python_bin" - "$page_result" "$repository" "$release_json" <<'PY'
+import json, re, sys
+from urllib.parse import unquote, urlsplit
+result, repository, output = sys.argv[1:]
+try:
+    status, final_url = result.split("\t", 1)
+    parsed = urlsplit(final_url)
+    prefix = f"/{repository}/releases/tag/"
+    if status != "200" or parsed.scheme != "https" or parsed.hostname != "github.com" or parsed.port not in (None, 443) or parsed.username or parsed.password or parsed.query or parsed.fragment or not parsed.path.startswith(prefix):
+        raise ValueError("latest-release page resolved to an unexpected URL")
+    tag = unquote(parsed.path[len(prefix):])
+    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+    if not match or "/" in tag:
+        raise ValueError("latest-release URL does not contain a stable semantic version tag")
+    version = ".".join(match.groups())
+    archive = f"shiori-{version}.tar.gz"
+    base = f"https://github.com/{repository}/releases/download/{tag}/"
+    payload = {"tag_name": tag, "draft": False, "prerelease": False, "assets": [
+        {"name": archive, "browser_download_url": base + archive},
+        {"name": "SHA256SUMS", "browser_download_url": base + "SHA256SUMS"}]}
+    with open(output, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream)
+except Exception as exc:
+    print(f"SHIORI installer: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+    then
+        fail "$fallback_reason; the official latest-release page returned an invalid release URL"
+    fi
+fi
 
 release_meta="$temporary_dir/release-meta.txt"
 if ! "$python_bin" - "$release_json" "$repository" > "$release_meta" <<'PY'
@@ -428,7 +487,8 @@ activated=1
 printf '%s\n' "$repository managed-install-v1" > "$managed_marker"
 
 path_config=""
-case "${SHELL##*/}" in
+current_shell=${SHELL:-}
+case "${current_shell##*/}" in
     zsh) path_config="$HOME/.zshrc" ;;
     bash)
         if [ "$system_name" = "Darwin" ]; then
@@ -445,7 +505,7 @@ case ":${PATH:-}:" in
     *)
         if ! grep -Fq '# >>> SHIORI PATH >>>' "$path_config" 2>/dev/null; then
             mkdir -p "$(dirname "$path_config")"
-            if [ "${SHELL##*/}" = "fish" ]; then
+            if [ "${current_shell##*/}" = "fish" ]; then
                 cat >> "$path_config" <<'EOF'
 
 # >>> SHIORI PATH >>>
@@ -464,7 +524,7 @@ esac
 EOF
             fi
         fi
-        if [ "${SHELL##*/}" = "fish" ]; then
+        if [ "${current_shell##*/}" = "fish" ]; then
             printf 'Added %s to %s. Open a new shell or run: fish_add_path "%s"\n' "$user_bin" "$path_config" "$user_bin"
         else
             printf 'Added %s to %s. Open a new shell or run: export PATH="$HOME/.local/bin:$PATH"\n' "$user_bin" "$path_config"

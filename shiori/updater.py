@@ -12,12 +12,14 @@ import json
 import os
 import re
 import secrets
+import ssl
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from urllib.parse import urlsplit
 from contextlib import contextmanager
@@ -27,8 +29,16 @@ from typing import Callable
 
 REPOSITORY = "ankush-exe/shiori"
 API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+LATEST_RELEASE_PAGE = f"https://github.com/{REPOSITORY}/releases/latest"
 MARKER = f"{REPOSITORY} managed-install-v1"
 TIMEOUT = 20
+
+
+def _safe_port(url) -> int | None:
+    try:
+        return url.port
+    except ValueError as exc:
+        raise UpdateError("release URL contains an invalid port") from exc
 
 
 class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -41,6 +51,34 @@ class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _open_url(request, *, timeout: int):
     return urllib.request.build_opener(_HTTPSOnlyRedirectHandler).open(request, timeout=timeout)
+
+
+class _OfficialReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow HTTPS redirects only while resolving GitHub's public latest page."""
+
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        parsed = urlsplit(new_url)
+        if (parsed.scheme.lower() != "https" or parsed.hostname != "github.com"
+                or _safe_port(parsed) not in (None, 443) or parsed.username or parsed.password):
+            raise UpdateError("the latest-release page redirected outside the official HTTPS GitHub repository")
+        return super().redirect_request(request, fp, code, message, headers, new_url)
+
+
+def _open_release_page(request, *, timeout: int):
+    return urllib.request.build_opener(_OfficialReleaseRedirectHandler).open(request, timeout=timeout)
+
+
+class _GitHubAPIHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        parsed = urlsplit(new_url)
+        if (parsed.scheme.lower() != "https" or parsed.hostname != "api.github.com"
+                or _safe_port(parsed) not in (None, 443) or parsed.username or parsed.password):
+            raise UpdateError("the GitHub API redirected outside its official HTTPS host")
+        return super().redirect_request(request, fp, code, message, headers, new_url)
+
+
+def _open_api(request, *, timeout: int):
+    return urllib.request.build_opener(_GitHubAPIHostRedirectHandler).open(request, timeout=timeout)
 
 
 class UpdateError(RuntimeError):
@@ -213,37 +251,18 @@ def discover_install(*, home: Path | None = None, environ: dict[str, str] | None
     return Install(platform, root, launcher, current, active, version)
 
 
-def latest_release(*, opener: Callable = _open_url) -> dict[str, str]:
-    request = urllib.request.Request(API_URL, headers={"Accept": "application/vnd.github+json", "User-Agent": "SHIORI-Updater"})
-    try:
-        with opener(request, timeout=TIMEOUT) as response:
-            raw = response.read(2 * 1024 * 1024 + 1)
-            if len(raw) > 2 * 1024 * 1024:
-                raise UpdateError("GitHub release metadata is unexpectedly large")
-            payload = json.loads(raw.decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 403:
-            raise UpdateError("GitHub rate-limited the release lookup; wait and retry") from exc
-        if exc.code == 404:
-            raise UpdateError("no stable SHIORI release is currently published") from exc
-        raise UpdateError(f"GitHub release lookup failed (HTTP {exc.code})") from exc
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise UpdateError(f"could not read GitHub release metadata: {exc}") from exc
-    if not isinstance(payload, dict) or payload.get("draft") or payload.get("prerelease"):
-        raise UpdateError("GitHub did not return a stable release")
-    tag = payload.get("tag_name")
+def _stable_release(tag: object, assets: object) -> dict[str, str]:
     match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag if isinstance(tag, str) else "")
     if not match:
         raise UpdateError("release tag is not a stable semantic version")
     version = ".".join(match.groups())
-    assets = payload.get("assets")
     if not isinstance(assets, list):
         raise UpdateError("release assets are missing or malformed")
     archive = f"shiori-{version}.tar.gz"
     base = f"https://github.com/{REPOSITORY}/releases/download/{tag}/"
     mapped: dict[str, str] = {}
     for asset in assets:
-        if isinstance(asset, dict) and isinstance(asset.get("name"), str) and asset.get("name") in {archive, "SHA256SUMS"}:
+        if isinstance(asset, dict) and isinstance(asset.get("name"), str) and asset["name"] in {archive, "SHA256SUMS"}:
             name = asset["name"]
             if name in mapped:
                 raise UpdateError(f"release contains duplicate {name} assets")
@@ -252,6 +271,89 @@ def latest_release(*, opener: Callable = _open_url) -> dict[str, str]:
         raise UpdateError("release is missing required assets or uses unexpected asset URLs")
     return {"tag": tag, "version": version, "archive_name": archive,
             "archive_url": mapped[archive], "sums_url": mapped["SHA256SUMS"]}
+
+
+def _release_from_page(*, page_opener: Callable) -> dict[str, str]:
+    request = urllib.request.Request(LATEST_RELEASE_PAGE, headers={"User-Agent": "SHIORI-Updater"})
+    try:
+        with page_opener(request, timeout=TIMEOUT) as response:
+            final_url = response.geturl()
+            status = getattr(response, "status", None)
+            if status is None and hasattr(response, "getcode"):
+                status = response.getcode()
+    except UpdateError:
+        raise
+    except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise UpdateError(f"the official GitHub latest-release page could not be reached: {exc}") from exc
+    parsed = urlsplit(final_url)
+    port = _safe_port(parsed)
+    expected_path = f"/{REPOSITORY}/releases/tag/"
+    if (parsed.scheme != "https" or parsed.hostname != "github.com" or port not in (None, 443)
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or not parsed.path.startswith(expected_path)):
+        raise UpdateError("the official latest-release page redirected to an unexpected URL")
+    tag = parsed.path[len(expected_path):]
+    if not tag or "/" in tag or status not in (None, 200):
+        raise UpdateError("the official latest-release page did not resolve to a release tag")
+    tag = urllib.parse.unquote(tag)
+    release = _stable_release(tag, [
+        {"name": f"shiori-{tag.removeprefix('v')}.tar.gz", "browser_download_url": f"https://github.com/{REPOSITORY}/releases/download/{tag}/shiori-{tag.removeprefix('v')}.tar.gz"},
+        {"name": "SHA256SUMS", "browser_download_url": f"https://github.com/{REPOSITORY}/releases/download/{tag}/SHA256SUMS"},
+    ])
+    return release
+
+
+def _rate_limited(exc: urllib.error.HTTPError) -> bool:
+    if exc.code == 429:
+        return True
+    if exc.code != 403:
+        return False
+    headers = exc.headers or {}
+    if headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After"):
+        return True
+    try:
+        body = exc.read(64 * 1024).decode("utf-8", "replace").lower()
+    except OSError:
+        body = ""
+    return "rate limit" in body or "secondary rate" in body
+
+
+def latest_release(*, opener: Callable = _open_api,
+                   page_opener: Callable = _open_release_page) -> dict[str, str]:
+    request = urllib.request.Request(API_URL, headers={"Accept": "application/vnd.github+json", "User-Agent": "SHIORI-Updater"})
+    fallback_reason: str | None = None
+    try:
+        with opener(request, timeout=TIMEOUT) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise UpdateError("GitHub release metadata is unexpectedly large")
+            payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict) or payload.get("draft") or payload.get("prerelease"):
+            raise UpdateError("GitHub did not return a stable release")
+        return _stable_release(payload.get("tag_name"), payload.get("assets"))
+    except urllib.error.HTTPError as exc:
+        if _rate_limited(exc):
+            retry = (exc.headers or {}).get("Retry-After") or (exc.headers or {}).get("X-RateLimit-Reset")
+            fallback_reason = f"GitHub API rate limit reached{f' (retry guidance: {retry})' if retry else ''}"
+        elif exc.code == 404:
+            raise UpdateError("no stable SHIORI release is currently published") from exc
+        elif exc.code >= 500:
+            fallback_reason = f"GitHub API is unavailable (HTTP {exc.code})"
+        else:
+            raise UpdateError(f"GitHub release lookup failed (HTTP {exc.code})") from exc
+    except UpdateError:
+        raise
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, ssl.SSLError):
+            raise UpdateError(f"GitHub release lookup failed TLS verification: {reason}") from exc
+        fallback_reason = f"GitHub API is unavailable: {exc}"
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise UpdateError(f"GitHub returned invalid release metadata: {exc}") from exc
+    try:
+        return _release_from_page(page_opener=page_opener)
+    except UpdateError as fallback_error:
+        raise UpdateError(f"{fallback_reason}; official latest-release fallback failed: {fallback_error}") from fallback_error
 
 
 def _download(url: str, destination: Path, *, opener: Callable = _open_url) -> None:

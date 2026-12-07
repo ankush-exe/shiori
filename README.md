@@ -6,9 +6,9 @@ A keyboard-first terminal workspace for capturing, organizing and retrieving per
 
 ## Requirements and platform targets
 
-- SHIORI 0.4.0 requires Python 3.11 or newer (`requires-python = ">=3.11"`).
+- SHIORI 0.4.1 requires Python 3.11 or newer (`requires-python = ">=3.11"`) with SQLite FTS5 enabled.
 - SQLite must have FTS5 enabled; the application checks it while initializing the database.
-- `install.sh` targets macOS, Linux and WSL. `install.ps1` targets Windows PowerShell. These are installer targets, not a declaration that all platforms have been tested. This development environment has exercised macOS only; Linux, WSL and Windows still need host validation.
+- `install.sh` targets macOS, Linux and WSL. `install.ps1` targets Windows PowerShell 5.1 and 7. CI includes architecture-specific macOS checks, Windows PowerShell edition checks, and disposable Linux distribution installer jobs. WSL2 remains a manual host test.
 
 ## Install
 
@@ -18,13 +18,15 @@ On macOS, Linux or WSL, install or update the latest stable release with:
 curl -fsSL https://raw.githubusercontent.com/ankush-exe/shiori/main/install.sh | bash
 ```
 
-The installer requires `curl`, Python 3.11 or newer, and a Python build with SQLite FTS5 enabled. It checks these requirements before activating SHIORI. `install.sh` supports macOS, Linux and WSL. In Windows PowerShell, use the supported PowerShell installer:
+The POSIX installer requires `curl`, `mktemp`, Python 3.11 or newer, and a Python build with SQLite FTS5 enabled. It checks these requirements before activating SHIORI. No OS package manager is invoked; install the prerequisites using your system's normal method. `install.sh` supports macOS, Linux and WSL. Apple Silicon and Intel Macs use the Python interpreter available on PATH (or `SHIORI_PYTHON`); ensure it matches the host architecture. In Windows, use Windows PowerShell 5.1 or PowerShell 7 with Python 3.11+ and SQLite FTS5:
 
 ```powershell
 irm https://raw.githubusercontent.com/ankush-exe/shiori/main/install.ps1 | iex
 ```
 
-The installers use an isolated environment in a user-owned directory and do not require administrator privileges. They validate stable GitHub release metadata, the source archive SHA256, package identity, and version before activation. On macOS/Linux/WSL, the launcher is in `~/.local/bin`; Windows uses `%USERPROFILE%\.local\bin`. Open a new terminal if the installer added that directory to PATH.
+The installers use an isolated environment in a user-owned directory and do not require administrator privileges. They first validate stable GitHub release API metadata. If the API is rate limited (HTTP 429 or a 403 with rate-limit evidence) or unavailable, they follow the official HTTPS `/releases/latest` redirect and accept only a stable semantic-version tag at the exact SHIORI repository URL. They do not parse the page body. The archive and SHA256SUMS are then fetched from the official release URL and validated for checksum, package identity, and version before activation. The checksum manifest is published alongside the archive and does not independently authenticate GitHub release metadata. On macOS/Linux/WSL, the launcher is in `~/.local/bin`; Windows uses `%USERPROFILE%\.local\bin`. Open a new terminal if the installer added that directory to PATH.
+
+The installer requires internet access to `api.github.com` and `github.com`. If both the API and official release page are unavailable, check network filtering, TLS inspection, or a temporary GitHub outage and retry. HTTP 403 responses without rate-limit evidence are reported as access failures and are not treated as a rate limit. On Linux, installation requires a Python distribution that supplies `venv`, pip, and SQLite FTS5. The Linux CI workflow tests Ubuntu LTS, Debian stable, Fedora, Arch Linux, Linux Mint, and Alpine in clean containers. Alpine is supported only if its container job confirms the required standard-library `venv` behavior, pip, and FTS5; a failing Alpine job means it remains unsupported. WSL2 installation uses the Linux path and requires manual verification on a Windows host.
 
 On POSIX systems, set `SHIORI_PYTHON=/path/to/python3.11` to select an interpreter. On Windows, the installer searches the Python launcher and user-installed Python commands for version 3.11 or newer. After installation, open a terminal and verify the command, then launch SHIORI:
 
@@ -156,7 +158,11 @@ Existing application environments and database files are retained. Remove databa
 
 ## Platform verification
 
-CI runs the automated suite on macOS, Ubuntu, and Windows with Python 3.11–3.13. WSL is an installer target and uses the Linux updater path; it is not a separate CI host. Local development and verification for this version have been performed on macOS. CI coverage does not replace testing on every supported shell, PowerShell edition, filesystem, or WSL configuration.
+CI runs automated tests on Apple Silicon and Intel macOS runners, Ubuntu, and Windows with Python 3.11–3.13. Additional jobs test PowerShell 5.1 and 7 and install SHIORI in clean Ubuntu LTS, Debian stable, Fedora, Arch, Linux Mint, and Alpine containers. The standard Apple Silicon runner is M1-class hardware; later M-series chips are not individually covered. Windows jobs use GitHub-hosted Windows Server, so Windows 10/11 client versions still need host validation. WSL2 cannot currently run as a GitHub-hosted runner; use the manual procedure below. CI coverage does not replace testing on every shell, filesystem, Apple Silicon generation, or WSL configuration.
+
+For WSL2 manual verification, use a clean Windows 10/11 host with WSL2 and Ubuntu installed. Inside the Ubuntu shell, confirm `python3 -c 'import sqlite3; sqlite3.connect(":memory:").execute("create virtual table f using fts5(x)")'`, install `curl` and `mktemp` if needed, run the POSIX installer, check `shiori --version` and `shiori --help`, rerun the installer to exercise update behavior, and verify an existing file under `~/.local/share/shiori` remains unchanged.
+
+For Windows 10/11 client verification, run both Windows PowerShell 5.1 and PowerShell 7 in a disposable user profile. Install Python 3.11 or newer with SQLite FTS5, run `install.ps1`, verify `shiori --version` and `shiori --help`, rerun the installer, confirm the star request appears only on the first install, and confirm an existing file in `%APPDATA%\SHIORI` remains unchanged.
 
 ## Tests and architecture
 
