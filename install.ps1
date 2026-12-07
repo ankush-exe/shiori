@@ -14,6 +14,7 @@ $Activated = $false
 $LockStream = $null
 $LockAcquired = $false
 $ShioriLauncherTemp = $null
+$ShioriLauncherPath = $null
 $CurrentTemp = $null
 
 function Stop-Install([string]$Message) {
@@ -84,7 +85,15 @@ try {
     $existingShioriLauncher = Get-Item -LiteralPath (Join-Path $UserBin 'shiori.cmd') -Force -ErrorAction SilentlyContinue
     $FreshInstall = -not $existingInstallRoot -and -not $existingShioriLauncher -and -not (Get-Command shiori -ErrorAction SilentlyContinue)
     $Python = Get-CompatiblePython
-    Invoke-ShioriPython -Python $Python -Arguments @('-c', 'import sqlite3; c=sqlite3.connect(":memory:"); c.execute("CREATE VIRTUAL TABLE temp.shiori_fts_check USING fts5(value)"); c.close()')
+    New-Item -ItemType Directory -Path $TemporaryRoot -Force | Out-Null
+    $FtsCheckPath = Join-Path $TemporaryRoot 'check_fts5.py'
+    @'
+import sqlite3
+connection = sqlite3.connect(":memory:")
+connection.execute("CREATE VIRTUAL TABLE temp.shiori_fts_check USING fts5(value)")
+connection.close()
+'@ | Set-Content -LiteralPath $FtsCheckPath -Encoding ASCII
+    Invoke-ShioriPython -Python $Python -Arguments @($FtsCheckPath)
 
     $ShioriLauncherPath = Join-Path $UserBin 'shiori.cmd'
     $launcherItem = Get-Item -LiteralPath $ShioriLauncherPath -Force -ErrorAction SilentlyContinue
@@ -349,7 +358,15 @@ except Exception as error:
     Invoke-ShioriPython -Python $venvPython -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', $ArchivePath)
     Push-Location $TemporaryRoot
     try {
-        Invoke-ShioriPython -Python $venvPython -Arguments @('-c', "import sqlite3, shiori; assert shiori.__version__ == '$ReleaseVersion'; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE temp.shiori_fts_check USING fts5(value)'); c.close()")
+        $InstalledCheckPath = Join-Path $TemporaryRoot 'validate_installed_package.py'
+        @"
+import sqlite3, shiori
+assert shiori.__version__ == '$ReleaseVersion'
+connection = sqlite3.connect(":memory:")
+connection.execute("CREATE VIRTUAL TABLE temp.shiori_fts_check USING fts5(value)")
+connection.close()
+"@ | Set-Content -LiteralPath $InstalledCheckPath -Encoding ASCII
+        Invoke-ShioriPython -Python $venvPython -Arguments @($InstalledCheckPath)
     } finally {
         Pop-Location
     }

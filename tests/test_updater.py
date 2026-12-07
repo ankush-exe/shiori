@@ -638,6 +638,11 @@ def test_installer_welcome_and_star_are_fresh_only_and_color_respecting():
     assert "Scripts\\notch.exe" in powershell
     assert '"$shiori_launcher" --help' in shell
     assert '& $ShioriLauncherPath --help' in powershell
+    assert "$ShioriLauncherPath = $null" in powershell
+    assert "$FtsCheckPath = Join-Path $TemporaryRoot 'check_fts5.py'" in powershell
+    assert "$InstalledCheckPath = Join-Path $TemporaryRoot 'validate_installed_package.py'" in powershell
+    assert "Invoke-ShioriPython -Python $Python -Arguments @($FtsCheckPath)" in powershell
+    assert "Invoke-ShioriPython -Python $venvPython -Arguments @($InstalledCheckPath)" in powershell
     assert 'notch.install.lock' in shell and 'notch.install.lock' in powershell
     assert 'fcntl.flock' in shell and 'exec 9>&-' in shell
     assert '$LockStream.Lock(0, 1)' in powershell and '$LockStream.Unlock(0, 1)' in powershell
