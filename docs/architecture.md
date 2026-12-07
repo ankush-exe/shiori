@@ -11,6 +11,10 @@
 
 SQLite is the source of truth. The V1 note operations remain available and the CLI and TUI share those core services.
 
+The TUI editor debounces changes and serializes asynchronous SQLite writes. Each edit advances a revision; if the editor changes while a write is in flight, the save loop writes the newer snapshot before marking the editor clean. Note navigation, panel navigation, manual save, and normal quit flush pending edits. Failed writes leave the editor dirty and surface an error/retry hint. Textual's `Unmount` event provides a best-effort final flush when the app is torn down externally; normal quit flushes before exiting. The editor-local select-all binding handles `Ctrl+A` and terminal-provided `Cmd+A`/`Meta+A` without installing a global shortcut. Mouse reporting stays disabled intentionally: mouse selection and context behavior are owned by the terminal and can differ by emulator/platform.
+
+Both the explorer and note editor use one-cell scrollbars with a muted hidden state; scrolling makes the thumb visible briefly, then it fades back into the background after inactivity.
+
 ## V2 schema
 
 - `workspaces`: workspace IDs, names, and timestamps. A new database starts with a `default` workspace. The simplified TUI opens that workspace, or the workspace containing a note opened directly by ID.
