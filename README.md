@@ -18,7 +18,7 @@ On macOS, Linux or WSL, install or update the latest stable release with:
 curl -fsSL https://raw.githubusercontent.com/ankush-exe/shiori/main/install.sh | bash
 ```
 
-The installer requires `curl`, Python 3.11 or newer, and a Python build with SQLite FTS5 enabled. It checks these requirements before activating SHIORI. `install.sh` supports macOS, Linux and WSL. In Windows PowerShell, the corresponding installer is:
+The installer requires `curl`, Python 3.11 or newer, and a Python build with SQLite FTS5 enabled. It checks these requirements before activating SHIORI. `install.sh` supports macOS, Linux and WSL. In Windows PowerShell, use the supported PowerShell installer:
 
 ```powershell
 irm https://raw.githubusercontent.com/ankush-exe/shiori/main/install.ps1 | iex
@@ -128,15 +128,15 @@ The file is `~/Library/Application Support/shiori/config.toml` on macOS, `%APPDA
 
 ## Database locations
 
-SHIORI keeps notes outside the source tree and retains the `notch.db` filename.
+SHIORI stores notes in a local SQLite database outside the source tree. Default data directories are:
 
-| Platform | Existing NOTCH database | New SHIORI database |
-| --- | --- | --- |
-| macOS | `~/Library/Application Support/NOTCH/notch.db` | `~/Library/Application Support/SHIORI/notch.db` |
-| Windows | `%APPDATA%\NOTCH\notch.db` | `%APPDATA%\SHIORI\notch.db` |
-| Linux / WSL | `$XDG_DATA_HOME/notch/notch.db` or `~/.local/share/notch/notch.db` | `$XDG_DATA_HOME/shiori/notch.db` or `~/.local/share/shiori/notch.db` |
+| Platform | Default data directory |
+| --- | --- |
+| macOS | `~/Library/Application Support/SHIORI/` |
+| Windows | `%APPDATA%\SHIORI\` |
+| Linux / WSL | `$XDG_DATA_HOME/shiori/` or `~/.local/share/shiori/` |
 
-On first launch, SHIORI checks the legacy path before creating a database in the new path. A sole existing database is used in place. It does not move or recreate it. If both locations exist, choose the desired one with `--db PATH`.
+SHIORI preserves compatibility with existing databases and continues using previously supported database locations when applicable. Existing databases are not moved, overwritten, or deleted automatically. If more than one supported default database is found, SHIORI stops and requires you to select one explicitly with `--db PATH`. Schema migrations are transactional.
 
 ## Uninstall
 
