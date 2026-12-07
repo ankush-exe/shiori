@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.request
 import urllib.error
 from pathlib import Path
 
@@ -37,6 +38,14 @@ class Response:
         return body
 
 
+class PageResponse(Response):
+    status = 200
+    def __init__(self, url):
+        super().__init__(b"")
+        self.url = url
+    def geturl(self): return self.url
+
+
 def test_semantic_versions_and_malformed_values():
     assert updater._version("0.10.0") > updater._version("0.9.9")
     with pytest.raises(updater.UpdateError): updater._version("v1.2.3")
@@ -51,9 +60,32 @@ def test_release_metadata_validation_and_api_errors():
     malformed = release(assets=[])
     with pytest.raises(updater.UpdateError, match="assets"):
         updater.latest_release(opener=lambda *a, **k: Response(json.dumps(malformed).encode()))
-    def limited(*a, **k): raise urllib.error.HTTPError("url", 403, "limited", {}, None)
-    with pytest.raises(updater.UpdateError, match="rate-limited"):
-        updater.latest_release(opener=limited)
+    def limited(*a, **k):
+        raise urllib.error.HTTPError("url", 403, "limited", {"X-RateLimit-Remaining": "0", "Retry-After": "60"}, None)
+    assert updater.latest_release(opener=limited, page_opener=lambda *a, **k: PageResponse(
+        "https://github.com/ankush-exe/shiori/releases/tag/v1.2.3"))["version"] == "1.2.3"
+    body_limited = urllib.error.HTTPError("url", 403, "forbidden", {}, io.BytesIO(b"API rate limit exceeded"))
+    assert updater.latest_release(opener=lambda *a, **k: (_ for _ in ()).throw(body_limited),
+                                 page_opener=lambda *a, **k: PageResponse(
+                                     "https://github.com/ankush-exe/shiori/releases/tag/v1.2.3"))["version"] == "1.2.3"
+    def limited_429(*a, **k): raise urllib.error.HTTPError("url", 429, "limited", {}, None)
+    assert updater.latest_release(opener=limited_429, page_opener=lambda *a, **k: PageResponse(
+        "https://github.com/ankush-exe/shiori/releases/tag/1.2.3"))["tag"] == "1.2.3"
+    def unrelated_403(*a, **k): raise urllib.error.HTTPError("url", 403, "forbidden", {}, None)
+    with pytest.raises(updater.UpdateError, match="HTTP 403"):
+        updater.latest_release(opener=unrelated_403)
+    def network_failure(*a, **k): raise urllib.error.URLError("offline")
+    assert updater.latest_release(opener=network_failure, page_opener=lambda *a, **k: PageResponse(
+        "https://github.com/ankush-exe/shiori/releases/tag/v1.2.3"))["version"] == "1.2.3"
+    with pytest.raises(updater.UpdateError, match="fallback failed"):
+        updater.latest_release(opener=limited_429, page_opener=lambda *a, **k: (_ for _ in ()).throw(
+            urllib.error.URLError("offline")))
+    for url in ("https://github.com/other/repo/releases/tag/v1.2.3",
+                "https://github.com/ankush-exe/shiori/releases/v1.2.3",
+                "https://github.com/ankush-exe/shiori/releases/tag/v1.2.3-rc.1",
+                "https://github.com:99999/ankush-exe/shiori/releases/tag/v1.2.3"):
+        with pytest.raises(updater.UpdateError):
+            updater.latest_release(opener=limited_429, page_opener=lambda *a, u=url, **k: PageResponse(u))
     with pytest.raises(updater.UpdateError):
         updater.latest_release(opener=lambda *a, **k: Response(b"{"))
 
@@ -65,6 +97,78 @@ def test_redirect_handler_rejects_tls_downgrade_and_credentials():
         handler.redirect_request(request, None, 302, "Found", {}, "http://example.invalid/file")
     with pytest.raises(updater.UpdateError, match="not HTTPS"):
         handler.redirect_request(request, None, 302, "Found", {}, "https://user:pass@example.invalid/file")
+
+
+def test_release_fallback_redirect_handler_is_limited_to_official_github_host():
+    handler = updater._OfficialReleaseRedirectHandler()
+    request = updater.urllib.request.Request(updater.LATEST_RELEASE_PAGE)
+    for target in ("http://github.com/ankush-exe/shiori/releases/tag/v1.2.3",
+                   "https://github.com.evil.example/ankush-exe/shiori/releases/tag/v1.2.3",
+                   "https://user@github.com/ankush-exe/shiori/releases/tag/v1.2.3"):
+        with pytest.raises(updater.UpdateError):
+            handler.redirect_request(request, None, 302, "Found", {}, target)
+
+
+def test_installer_release_discovery_fallback_contracts():
+    root = Path(__file__).parents[1]
+    shell = (root / "install.sh").read_text(encoding="utf-8")
+    powershell = (root / "install.ps1").read_text(encoding="utf-8")
+    for source in (shell, powershell):
+        assert "releases/latest" in source
+        assert "releases/tag/" in source
+        assert "rate limit" in source.lower()
+        assert "retry-after" in source.lower()
+        assert "secondary rate" in source
+        assert "https" in source.lower()
+        assert "shiori-" in source and "SHA256SUMS" in source
+    assert "--max-redirs 0" in shell
+    assert "--proto-redir '=https'" in shell
+    assert "OfficialRedirect" in powershell
+    assert "ApiRedirect" in powershell
+    assert "Invoke-RestMethod" not in powershell
+
+
+def test_posix_installer_fallback_validates_final_url_and_builds_official_assets(tmp_path, monkeypatch):
+    shell = (Path(__file__).parents[1] / "install.sh").read_text(encoding="utf-8")
+    marker = 'if ! "$python_bin" - "$page_result" "$repository" "$release_json" <<\'PY\'\n'
+    code = shell.split(marker, 1)[1].split("\nPY\n", 1)[0]
+    output = tmp_path / "release.json"
+    monkeypatch.setattr(sys, "argv", ["discovery", "200\thttps://github.com/ankush-exe/shiori/releases/tag/v1.2.3", updater.REPOSITORY, str(output)])
+    exec(compile(code, "install.sh fallback validator", "exec"), {"__name__": "__main__"})
+    payload = json.loads(output.read_text())
+    assert payload["tag_name"] == "v1.2.3"
+    assert {asset["name"] for asset in payload["assets"]} == {"shiori-1.2.3.tar.gz", "SHA256SUMS"}
+    monkeypatch.setattr(sys, "argv", ["discovery", "200\thttps://evil.example/ankush-exe/shiori/releases/tag/v1.2.3", updater.REPOSITORY, str(output)])
+    with pytest.raises(SystemExit):
+        exec(compile(code, "install.sh fallback validator", "exec"), {"__name__": "__main__"})
+
+
+def test_powershell_installer_python_discovery_fallback_uses_mocked_http(tmp_path, monkeypatch):
+    source = (Path(__file__).parents[1] / "install.ps1").read_text(encoding="utf-8")
+    start = source.index("$DiscoveryPath =")
+    code = source[source.index("@'\n", start) + 3:source.index("\n'@ | Set-Content", start)]
+    output = tmp_path / "release.json"
+
+    class FakePage:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def geturl(self): return "https://github.com/ankush-exe/shiori/releases/tag/v1.4.0"
+        def getcode(self): return 200
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            url = request.full_url if hasattr(request, "full_url") else request
+            if url.startswith("https://api.github.com/"):
+                raise urllib.error.HTTPError(url, 429, "limited", {}, None)
+            return FakePage()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: FakeOpener())
+    monkeypatch.setattr(sys, "argv", ["discover_release.py", updater.REPOSITORY, updater.API_URL,
+                                        updater.LATEST_RELEASE_PAGE, str(output)])
+    exec(compile(code, "install.ps1 embedded release discovery", "exec"), {"__name__": "__main__"})
+    payload = json.loads(output.read_text())
+    assert payload["tag_name"] == "v1.4.0"
+    assert payload["assets"][0]["browser_download_url"].startswith("https://github.com/ankush-exe/shiori/releases/download/v1.4.0/")
 
 
 def managed_posix(tmp_path: Path, version="0.9.0"):
