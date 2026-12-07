@@ -1,13 +1,16 @@
 import asyncio
+import sqlite3
+import threading
 from xml.etree import ElementTree
 
 import pytest
 
 from shiori.core.notes import create_note, get_note, list_notes
 from shiori.core.tree import create_folder, list_nodes
-from shiori.tui.app import ShioriApp
+from shiori.tui.app import NoteEditor, ShioriApp
 from textual.app import App
 from textual.widgets import Input, TextArea
+import shiori.tui.app as tui_app
 
 
 def assert_tree_depths(app, expected):
@@ -379,4 +382,189 @@ def test_tui_forces_terminal_mouse_support_off(db, monkeypatch):
 
     monkeypatch.setattr(App, "run", capture_run)
     ShioriApp(database_path=db.path).run(mouse=True)
+    assert requested["mouse"] is False
+
+
+def test_autosave_debounces_rapid_typing_and_saves_final_content(db, monkeypatch):
+    note = create_note("Autosave", "", db=db)
+    monkeypatch.setattr(ShioriApp, "AUTOSAVE_DELAY", 0.12)
+    original = tui_app.edit_note
+    writes = []
+
+    def record_write(*args, **kwargs):
+        writes.append(kwargs.get("content"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tui_app, "edit_note", record_write)
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
+        async with app.run_test(size=(100, 32)) as pilot:
+            app.query_one("#note-content", TextArea).focus()
+            await pilot.press(*list("rapid typing"))
+            await pilot.pause(0.04)
+            assert writes == []
+            await pilot.pause(0.2)
+            assert get_note(note.id, db=db).content == "rapid typing"
+            assert writes == ["rapid typing"]
+
+    asyncio.run(exercise())
+
+
+def test_switching_notes_flushes_pending_autosave(db, monkeypatch):
+    first = create_note("First", "before", db=db)
+    second = create_note("Second", "other", db=db)
+    monkeypatch.setattr(ShioriApp, "AUTOSAVE_DELAY", 10)
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=first.id, start_editing=True)
+        async with app.run_test(size=(100, 32)):
+            editor = app.query_one("#note-content", TextArea)
+            editor.text = "pending markdown\n**still here**"
+            await app.open_note(second.id)
+            assert app.open_note_id == second.id
+
+    asyncio.run(exercise())
+    assert get_note(first.id, db=db).content == "pending markdown\n**still here**"
+
+
+def test_stale_autosave_snapshot_cannot_overwrite_newer_editor_content(db, monkeypatch):
+    note = create_note("Race", "before", db=db)
+    monkeypatch.setattr(ShioriApp, "AUTOSAVE_DELAY", 10)
+    original = tui_app.edit_note
+    started = threading.Event()
+    release = threading.Event()
+    writes = []
+
+    def controlled_write(*args, **kwargs):
+        writes.append(kwargs["content"])
+        if len(writes) == 1:
+            started.set()
+            assert release.wait(2)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tui_app, "edit_note", controlled_write)
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
+        async with app.run_test(size=(100, 32)) as pilot:
+            editor = app.query_one("#note-content", TextArea)
+            editor.text = "first snapshot"
+            await pilot.pause()
+            save = asyncio.create_task(app._flush_pending_changes())
+            assert await asyncio.to_thread(started.wait, 1)
+            editor.text = "newer final content"
+            await pilot.pause()
+            release.set()
+            assert await save
+
+    asyncio.run(exercise())
+    assert writes == ["first snapshot", "newer final content"]
+    assert get_note(note.id, db=db).content == "newer final content"
+
+
+def test_autosave_failure_keeps_editor_dirty_and_can_be_retried(db, monkeypatch):
+    note = create_note("Failure", "before", db=db)
+    monkeypatch.setattr(ShioriApp, "AUTOSAVE_DELAY", 10)
+    original = tui_app.edit_note
+
+    def fail_write(*args, **kwargs):
+        raise sqlite3.OperationalError("database is busy")
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
+        async with app.run_test(size=(100, 32)):
+            app.query_one("#note-content", TextArea).text = "unsaved draft"
+            monkeypatch.setattr(tui_app, "edit_note", fail_write)
+            assert not await app._flush_pending_changes()
+            assert app.dirty
+            assert app._save_error == "database is busy"
+            assert app.query_one("#note-content", TextArea).text == "unsaved draft"
+            monkeypatch.setattr(tui_app, "edit_note", original)
+            assert await app._flush_pending_changes()
+
+    asyncio.run(exercise())
+    assert get_note(note.id, db=db).content == "unsaved draft"
+
+
+def test_unmount_flushes_pending_editor_snapshot(db, monkeypatch):
+    note = create_note("Shutdown", "before", db=db)
+    monkeypatch.setattr(ShioriApp, "AUTOSAVE_DELAY", 10)
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
+        async with app.run_test(size=(100, 32)) as pilot:
+            app.query_one("#note-content", TextArea).text = "saved on shutdown"
+            await pilot.pause()
+
+    asyncio.run(exercise())
+    assert get_note(note.id, db=db).content == "saved on shutdown"
+
+
+def test_select_all_binding_is_scoped_to_note_editor(db):
+    note = create_note("Selection", "first line\nsecond line", db=db)
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
+        async with app.run_test(size=(100, 32)) as pilot:
+            editor = app.query_one("#note-content", TextArea)
+            assert isinstance(editor, NoteEditor)
+            editor.focus()
+            await pilot.press("super+a")
+            await pilot.pause()
+            assert editor.selected_text == "first line\nsecond line"
+            await pilot.press("ctrl+a")
+            await pilot.pause()
+            assert editor.selected_text == "first line\nsecond line"
+            assert app.query_one("#note-title", Input).value == "Selection"
+            previous_selection = editor.selection
+            app.query_one("#note-title", Input).focus()
+            await pilot.press("super+a")
+            assert editor.selection == previous_selection
+
+    asyncio.run(exercise())
+
+
+def test_scrollbars_are_narrow_transient_and_still_scroll(db, monkeypatch):
+    note = create_note("Long", "\n".join(f"line {n}" for n in range(100)), db=db)
+    monkeypatch.setattr(NoteEditor, "SCROLLBAR_HIDE_DELAY", 0.08)
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
+        async with app.run_test(size=(80, 16)) as pilot:
+            editor = app.query_one("#note-content", NoteEditor)
+            assert editor.styles.scrollbar_size_vertical == 1
+            assert "scrollbar-visible" not in editor.classes
+            editor.scroll_to(y=50, animate=False, force=True)
+            await pilot.pause()
+            assert editor.scroll_y > 0
+            assert "scrollbar-visible" in editor.classes
+            await pilot.pause(0.15)
+            assert "scrollbar-visible" not in editor.classes
+            editor.scroll_to(y=25, animate=False, force=True)
+            assert "scrollbar-visible" in editor.classes
+            editor.scroll_to(y=0, animate=False, force=True)
+            assert editor.scroll_y == 0
+
+    asyncio.run(exercise())
+
+
+def test_note_editor_shortcuts_remain_local_and_mouse_reporting_stays_disabled(db):
+    bindings = {key for binding in NoteEditor.BINDINGS for key in binding.key.split(",")}
+    assert {"ctrl+a", "super+a", "meta+a"} <= bindings
+    assert not any("mouse" in binding.key for binding in NoteEditor.BINDINGS)
+
+    requested = {}
+
+    def capture_run(self, **kwargs):
+        requested.update(kwargs)
+
+    from textual.app import App as TextualApp
+
+    original_run = TextualApp.run
+    TextualApp.run = capture_run
+    try:
+        ShioriApp(database_path=db.path).run(mouse=True)
+    finally:
+        TextualApp.run = original_run
     assert requested["mouse"] is False

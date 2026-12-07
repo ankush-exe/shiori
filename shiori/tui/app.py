@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import DescendantFocus
+from textual.css.query import NoMatches
 from textual.widgets import Input, Static, TextArea
 
 from shiori.tui.intro import CalligraphyIntro, STROKES
@@ -29,15 +31,50 @@ from shiori.db.database import Database, get_database
 from shiori.models import Note, TreeNode
 
 
-class ExplorerView(VerticalScroll):
+class _AutoHidingScrollbar:
+    """Keep a one-cell scrollbar visible briefly after the viewport moves."""
+
+    SCROLLBAR_HIDE_DELAY = 1.0
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._scrollbar_hide_timer = None
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if round(old_value) == round(new_value) or not self.is_mounted:
+            return
+        self.set_class(True, "scrollbar-visible")
+        if self._scrollbar_hide_timer is not None:
+            self._scrollbar_hide_timer.stop()
+        self._scrollbar_hide_timer = self.set_timer(
+            self.SCROLLBAR_HIDE_DELAY, self._hide_scrollbar
+        )
+
+    def _hide_scrollbar(self) -> None:
+        self._scrollbar_hide_timer = None
+        if self.is_mounted:
+            self.set_class(False, "scrollbar-visible")
+
+
+class ExplorerView(_AutoHidingScrollbar, VerticalScroll):
     """Focusable viewport; row navigation is handled by Vim-style app bindings."""
 
     can_focus = True
 
 
+class NoteEditor(_AutoHidingScrollbar, TextArea):
+    """TextArea with editor-local select-all and a transient scrollbar."""
+
+    BINDINGS = [
+        Binding("ctrl+a,super+a,meta+a", "select_all", "Select all", show=False),
+    ]
+
+
 class ShioriApp(App[None]):
     TITLE = "SHIORI 栞"
     ENABLE_COMMAND_PALETTE = False
+    AUTOSAVE_DELAY = 0.8
     CSS = """
     Screen {
         layers: base intro;
@@ -106,7 +143,18 @@ class ShioriApp(App[None]):
 
     #explorer {
         height: 1fr;
+        scrollbar-size-vertical: 1;
         scrollbar-size-horizontal: 0;
+        scrollbar-color: #111318;
+        scrollbar-background: #111318;
+    }
+
+    #explorer.scrollbar-visible,
+    #note-content.scrollbar-visible {
+        scrollbar-color: #747b88;
+        scrollbar-background: #111318;
+        scrollbar-color-hover: #a0a6b1;
+        scrollbar-color-active: #d5a0b5;
     }
 
     .tree-row {
@@ -153,6 +201,9 @@ class ShioriApp(App[None]):
         background: transparent;
         padding: 0 1;
         color: #d9dce3;
+        scrollbar-size-vertical: 1;
+        scrollbar-color: #111318;
+        scrollbar-background: #111318;
     }
 
     #note-title:disabled,
@@ -206,6 +257,13 @@ class ShioriApp(App[None]):
         self.open_note_id: str | None = None
         self.current_note: Note | None = None
         self.dirty = False
+        self._edit_revision = 0
+        self._pending_title = ""
+        self._pending_content = ""
+        self._save_error: str | None = None
+        self._autosave_timer = None
+        self._save_lock = asyncio.Lock()
+        self._shutting_down = False
         self._loading_editor = False
         self._panel = "explorer"
         self.expanded_ids: set[str] = set()
@@ -287,7 +345,7 @@ class ShioriApp(App[None]):
             with Vertical(id="editor-pane"):
                 yield Static("WRITE-UP", id="editor-heading")
                 yield Input(placeholder="Select a note", id="note-title", disabled=True)
-                yield TextArea(id="note-content", soft_wrap=True, read_only=True)
+                yield NoteEditor(id="note-content", soft_wrap=True, read_only=True)
         yield Static("", id="key-hints")
         if getattr(self, "_show_intro", False):
             yield CalligraphyIntro("", id="calligraphy-intro")
@@ -383,8 +441,13 @@ class ShioriApp(App[None]):
         self._panel = panel
         if not self.is_mounted:
             return
-        self.query_one("#explorer-pane").set_class(panel == "explorer", "focused")
-        self.query_one("#editor-pane").set_class(panel == "editor", "focused")
+        try:
+            self.query_one("#explorer-pane").set_class(panel == "explorer", "focused")
+            self.query_one("#editor-pane").set_class(panel == "editor", "focused")
+        except NoMatches:
+            # Textual may deliver a queued DescendantFocus after teardown removed
+            # the DOM nodes but before the app's Unmount event is dispatched.
+            return
         self._update_key_hints()
 
     def _update_key_hints(self) -> None:
@@ -397,7 +460,12 @@ class ShioriApp(App[None]):
         elif self.query_one("#search", Input).display:
             hint = "Enter search  ·  Esc clear"
         elif self._panel == "editor":
-            hint = "Tab explorer  ·  Shift+Tab title  ·  Ctrl+S save  ·  Esc return"
+            if self._save_error:
+                hint = "Unsaved changes — save failed  ·  Ctrl+S retry  ·  Esc return"
+            elif self.dirty:
+                hint = "Saving automatically…  ·  Ctrl+S save now  ·  Esc return"
+            else:
+                hint = "Tab explorer  ·  Shift+Tab title  ·  Ctrl+S save  ·  Esc return"
         elif self.search_active:
             hint = "j/k move  ·  Enter open  ·  Esc clear search  ·  Tab editor"
         elif self.size.width < 90:
@@ -426,6 +494,7 @@ class ShioriApp(App[None]):
         self.notify(str(error), severity="error")
 
     def _load_note(self, note: Note) -> None:
+        self._cancel_autosave_timer()
         self.workspace_id = get_node(note.id, db=self.database).workspace_id
         self._loading_editor = True
         self.current_note = note
@@ -436,11 +505,16 @@ class ShioriApp(App[None]):
         content.read_only = False
         title.value = note.title
         content.text = note.content
+        self._pending_title = note.title
+        self._pending_content = note.content
         self.dirty = False
+        self._save_error = None
         self._loading_editor = False
 
     def select_note(self, note: Note) -> None:
         """Load a note into the editor; retained for callers that open a note directly."""
+        if self.dirty and not self._save_current():
+            return
         self._load_note(note)
 
     def show_editor(self, editing: bool = False) -> None:
@@ -645,10 +719,10 @@ class ShioriApp(App[None]):
             self.cursor_id = ids[index + 1]
             self._sync_cursor_style()
 
-    def action_switch_panel(self) -> None:
+    async def action_switch_panel(self) -> None:
         if self._panel == "explorer":
             self._focus_editor()
-        else:
+        elif await self._flush_pending_changes():
             self._focus_explorer()
 
     def action_focus_title(self) -> None:
@@ -680,7 +754,7 @@ class ShioriApp(App[None]):
             await self.cancel_inline()
             return
         try:
-            if self.dirty and not self._save_current():
+            if not await self._flush_pending_changes():
                 return
             if mode == "create_note":
                 parent_id = self.inline_parent_id
@@ -731,12 +805,74 @@ class ShioriApp(App[None]):
     @on(Input.Changed, "#note-title")
     def title_changed(self) -> None:
         if not self._loading_editor and self.open_note_id:
-            self.dirty = True
+            self._mark_editor_dirty()
 
     @on(TextArea.Changed)
     def content_changed(self) -> None:
         if not self._loading_editor and self.open_note_id:
-            self.dirty = True
+            self._mark_editor_dirty()
+
+    def _cancel_autosave_timer(self) -> None:
+        if self._autosave_timer is not None:
+            self._autosave_timer.stop()
+            self._autosave_timer = None
+
+    def _mark_editor_dirty(self) -> None:
+        self.dirty = True
+        self._edit_revision += 1
+        self._save_error = None
+        self._pending_title = self.query_one("#note-title", Input).value
+        self._pending_content = self.query_one("#note-content", TextArea).text
+        self._cancel_autosave_timer()
+        if self.is_mounted and not self._shutting_down:
+            self._autosave_timer = self.set_timer(self.AUTOSAVE_DELAY, self._start_autosave)
+            self._update_key_hints()
+
+    def _start_autosave(self) -> None:
+        self._autosave_timer = None
+        if self.dirty and self.open_note_id:
+            # The save lock serializes timer, manual, navigation, and shutdown saves.
+            self.run_worker(
+                self._flush_pending_changes(),
+                name="note autosave",
+                group="note autosave",
+                exclusive=False,
+                exit_on_error=False,
+            )
+
+    async def _flush_pending_changes(self) -> bool:
+        """Persist the latest editor snapshot without allowing older writes to win."""
+        self._cancel_autosave_timer()
+        async with self._save_lock:
+            while self.dirty and self.open_note_id:
+                note_id = self.open_note_id
+                revision = self._edit_revision
+                try:
+                    saved_note = await asyncio.to_thread(
+                        edit_note,
+                        note_id,
+                        title=self._pending_title,
+                        content=self._pending_content,
+                        db=self.database,
+                    )
+                except Exception as exc:
+                    self._save_error = str(exc)
+                    if self.is_mounted and not self._shutting_down:
+                        self._show_error(exc)
+                        self._update_key_hints()
+                    return False
+
+                if self.open_note_id == note_id:
+                    self.current_note = saved_note
+                if self.open_note_id == note_id and self._edit_revision == revision:
+                    self.dirty = False
+                    self._save_error = None
+                    if self.is_mounted and not self._shutting_down:
+                        self._update_key_hints()
+                    break
+
+        self._cancel_autosave_timer()
+        return not self.dirty
 
     async def action_open_or_confirm(self) -> None:
         if self.pending_delete_id:
@@ -757,7 +893,7 @@ class ShioriApp(App[None]):
             await self.open_note(node.id)
 
     async def open_note(self, note_id: str) -> None:
-        if self.dirty and not self._save_current():
+        if not await self._flush_pending_changes():
             return
         try:
             self._load_note(get_note(note_id, db=self.database))
@@ -768,32 +904,44 @@ class ShioriApp(App[None]):
             self._show_error(exc)
 
     def _save_current(self) -> bool:
+        """Synchronous compatibility save for callers of select_note()."""
         if not self.open_note_id:
             return True
+        if self._save_lock.locked():
+            self._save_error = "A note save is still in progress. Retry selecting the note shortly."
+            if self.is_mounted:
+                self._show_error(RuntimeError(self._save_error))
+                self._update_key_hints()
+            return False
         try:
             self.current_note = edit_note(
                 self.open_note_id,
-                title=self.query_one("#note-title", Input).value,
-                content=self.query_one("#note-content", TextArea).text,
+                title=self._pending_title,
+                content=self._pending_content,
                 db=self.database,
             )
             self.dirty = False
+            self._save_error = None
+            self._cancel_autosave_timer()
             return True
         except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
-            self._show_error(exc)
+            self._save_error = str(exc)
+            if self.is_mounted and not self._shutting_down:
+                self._show_error(exc)
+                self._update_key_hints()
             return False
 
     async def save_editor(self) -> None:
         if not self.open_note_id:
             return
-        if self._save_current():
+        if await self._flush_pending_changes():
             await self.refresh_explorer(focus_id=self.cursor_id)
             self.notify("Saved")
 
     def action_save(self) -> None:
         self.run_worker(self.save_editor(), exclusive=True)
 
-    def action_cancel(self) -> None:
+    async def action_cancel(self) -> None:
         if self.pending_delete_id:
             self.pending_delete_id = None
             self._update_explorer_heading()
@@ -811,7 +959,7 @@ class ShioriApp(App[None]):
             self.run_worker(self.refresh_explorer(), exclusive=True)
             self._focus_explorer()
             return
-        if self._panel == "editor":
+        if self._panel == "editor" and await self._flush_pending_changes():
             self._focus_explorer()
 
     async def cancel_inline(self) -> None:
@@ -836,7 +984,7 @@ class ShioriApp(App[None]):
         self.run_worker(self.begin_inline_create("create_folder"), exclusive=True)
 
     async def begin_inline_create(self, mode: str) -> None:
-        if self.dirty and not self._save_current():
+        if not await self._flush_pending_changes():
             return
         node = self._active_node()
         parent_id = self._creation_parent_id(node)
@@ -873,7 +1021,7 @@ class ShioriApp(App[None]):
         self.run_worker(self.begin_inline_rename(node.id), exclusive=True)
 
     async def begin_inline_rename(self, node_id: str) -> None:
-        if self.dirty and not self._save_current():
+        if not await self._flush_pending_changes():
             return
         self.inline_mode = "rename"
         self.inline_node_id = node_id
@@ -910,12 +1058,15 @@ class ShioriApp(App[None]):
         node_id = self.pending_delete_id
         if not node_id:
             return
-        self.pending_delete_id = None
-        self._update_explorer_heading()
         try:
             removed_ids = {node.id for node in descendants(node_id, db=self.database)}
+            if self.open_note_id in removed_ids and not await self._flush_pending_changes():
+                return
+            self.pending_delete_id = None
+            self._update_explorer_heading()
             delete_node(node_id, db=self.database)
             if self.open_note_id in removed_ids:
+                self._cancel_autosave_timer()
                 self.open_note_id = None
                 self.current_note = None
                 self._loading_editor = True
@@ -925,6 +1076,7 @@ class ShioriApp(App[None]):
                 self.query_one("#note-content", TextArea).read_only = True
                 self._loading_editor = False
                 self.dirty = False
+                self._save_error = None
             self.cursor_id = None
             await self.refresh_explorer()
             self._focus_explorer()
@@ -932,9 +1084,15 @@ class ShioriApp(App[None]):
             self._show_error(exc)
 
     async def action_quit(self) -> None:
-        if self.dirty and not self._save_current():
+        if not await self._flush_pending_changes():
             return
         self.exit()
+
+    async def on_unmount(self) -> None:
+        """Best-effort final flush for shutdown paths outside the normal quit action."""
+        self._shutting_down = True
+        if self.dirty:
+            await self._flush_pending_changes()
 
 
 __all__ = ["ShioriApp"]

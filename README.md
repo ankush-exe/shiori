@@ -6,7 +6,7 @@ A keyboard-first terminal workspace for capturing, organizing and retrieving per
 
 ## Requirements and platform targets
 
-- SHIORI 0.4.1 requires Python 3.11 or newer (`requires-python = ">=3.11"`) with SQLite FTS5 enabled.
+- SHIORI 0.4.2 requires Python 3.11 or newer (`requires-python = ">=3.11"`) with SQLite FTS5 enabled.
 - SQLite must have FTS5 enabled; the application checks it while initializing the database.
 - `install.sh` targets macOS, Linux and WSL. `install.ps1` targets Windows PowerShell 5.1 and 7. CI includes architecture-specific macOS checks, Windows PowerShell edition checks, and disposable Linux distribution installer jobs. WSL2 remains a manual host test.
 
@@ -114,6 +114,8 @@ The TUI keeps a two-pane workspace explorer and Markdown editor. Mouse input is 
 - `/`: search all notes; Enter shows results and Esc clears search
 - `Tab`: switch between explorer and editor; `Shift+Tab` in the editor focuses the title
 - `Ctrl+S`: save editor changes; `q`: quit
+
+Editor changes are saved automatically after a short pause in typing. Switching notes, leaving the editor, and quitting also flush pending changes. `Ctrl+S` remains available to save immediately. If SQLite reports a save error, the draft remains in the editor and the status line offers a retry; it is not discarded silently. `Cmd+A`/`Ctrl+A` selects all text when the Markdown editor is focused. SHIORI leaves terminal mouse reporting disabled, so trackpad selection and right-click behavior remain controlled by the terminal emulator; these interactions vary between terminals.
 
 Explorer shortcuts stay inactive while typing in the title or Markdown content.
 
