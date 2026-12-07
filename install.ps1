@@ -15,7 +15,10 @@ $LockStream = $null
 $LockAcquired = $false
 $ShioriLauncherTemp = $null
 $ShioriLauncherPath = $null
+$CreatedShioriLauncher = $false
 $CurrentTemp = $null
+$CurrentBackup = $null
+$FailedPointerBackup = $null
 
 function Stop-Install([string]$Message) {
     throw "SHIORI installer: $Message"
@@ -313,6 +316,8 @@ except Exception as error:
     $NewEnvironment = Join-Path (Join-Path $InstallRoot 'versions') "venv-$ReleaseVersion-$runId"
     $currentFile = Join-Path $InstallRoot 'current.txt'
     $currentTemp = Join-Path $InstallRoot ".current-$runId.tmp"
+    $CurrentBackup = Join-Path $InstallRoot ".current-$runId.backup"
+    $FailedPointerBackup = Join-Path $InstallRoot ".current-$runId.failed"
     $previousPointer = $null
     $previousVersion = $null
     if (Test-Path $InstallRoot) {
@@ -387,13 +392,16 @@ if not defined NOTCH_VERSION (
 '@ | Set-Content -LiteralPath $ShioriLauncherTemp -Encoding ASCII
     $pointerName = Split-Path -Leaf $NewEnvironment
     Set-Content -LiteralPath $currentTemp -Value $pointerName -Encoding ASCII
-    if (Test-Path $ShioriLauncherPath) {
-        [IO.File]::Replace($ShioriLauncherTemp, $ShioriLauncherPath, $null)
+    if (Test-Path -LiteralPath $ShioriLauncherPath) {
+        # A validated managed launcher already reads the current.txt pointer;
+        # leaving it in place avoids an unnecessary replacement window.
+        Remove-Item -LiteralPath $ShioriLauncherTemp -Force
     } else {
         [IO.File]::Move($ShioriLauncherTemp, $ShioriLauncherPath)
+        $CreatedShioriLauncher = $true
     }
     if (Test-Path $currentFile) {
-        [IO.File]::Replace($currentTemp, $currentFile, $null)
+        [IO.File]::Replace($currentTemp, $currentFile, $CurrentBackup)
     } else {
         [IO.File]::Move($currentTemp, $currentFile)
     }
@@ -408,14 +416,15 @@ if not defined NOTCH_VERSION (
     if ($verificationError) {
         if ($null -ne $previousPointer) {
             try {
-                Set-Content -LiteralPath $currentTemp -Value $previousPointer -Encoding ASCII
-                [IO.File]::Replace($currentTemp, $currentFile, $null)
+                if (-not (Test-Path -LiteralPath $CurrentBackup -PathType Leaf)) { throw 'the saved previous pointer is missing' }
+                [IO.File]::Replace($CurrentBackup, $currentFile, $FailedPointerBackup)
                 if ($previousExecutable -match '\\notch\.exe$') {
                     $restored = (& $previousExecutable --version | Select-Object -First 1) -join ''
                 } else {
                     $restored = (& $ShioriLauncherPath --version | Select-Object -First 1) -join ''
                 }
                 if ($LASTEXITCODE -ne 0 -or $restored.Trim() -cne $previousVersion) { throw 'the old version did not verify' }
+                Remove-Item -LiteralPath $FailedPointerBackup -Force -ErrorAction SilentlyContinue
             } catch { Stop-Install "activation failed ($verificationError); rollback could not be verified: $_" }
             if ($previousExecutable -match '\\notch\.exe$' -and -not $existingShioriLauncher) {
                 Remove-Item -LiteralPath $ShioriLauncherPath -Force -ErrorAction SilentlyContinue
@@ -425,6 +434,9 @@ if not defined NOTCH_VERSION (
         Remove-Item -LiteralPath $currentFile, $ShioriLauncherPath -Force -ErrorAction Stop
         if ((Test-Path $currentFile) -or (Test-Path $ShioriLauncherPath)) { Stop-Install 'fresh activation cleanup could not be verified.' }
         Stop-Install "fresh installation verification failed ($verificationError); activation was removed."
+    }
+    if (Test-Path -LiteralPath $CurrentBackup) {
+        Remove-Item -LiteralPath $CurrentBackup -Force -ErrorAction SilentlyContinue
     }
     Set-Content -LiteralPath (Join-Path $InstallRoot '.notch-managed') -Value "$Repository managed-install-v1" -Encoding ASCII
     if (Test-Path $NotchLauncherPath) {
@@ -457,7 +469,7 @@ if not defined NOTCH_VERSION (
     if (-not $Activated -and $NewEnvironment -and (Test-Path $NewEnvironment)) {
         Remove-Item -LiteralPath $NewEnvironment -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if ($LockAcquired -and -not $Activated -and $FreshInstall -and (Test-Path $ShioriLauncherPath)) {
+    if ($LockAcquired -and -not $Activated -and $CreatedShioriLauncher -and (Test-Path $ShioriLauncherPath)) {
         Remove-Item -LiteralPath $ShioriLauncherPath -Force -ErrorAction SilentlyContinue
     }
     if ($ShioriLauncherTemp -and (Test-Path $ShioriLauncherTemp)) {

@@ -628,7 +628,10 @@ def test_installer_welcome_and_star_are_fresh_only_and_color_respecting():
     assert "if ($FreshInstall)" in powershell
     assert "is a link or reparse point; refusing to modify it" in powershell
     assert "$currentItem = Get-Item -LiteralPath $currentFile -Force -ErrorAction SilentlyContinue" in powershell
-    assert "[IO.File]::Replace($ShioriLauncherTemp, $ShioriLauncherPath, $null)" in powershell
+    assert "[IO.File]::Replace($currentTemp, $currentFile, $CurrentBackup)" in powershell
+    assert "[IO.File]::Replace($CurrentBackup, $currentFile, $FailedPointerBackup)" in powershell
+    assert "$CreatedShioriLauncher = $true" in powershell
+    assert "-not $Activated -and $CreatedShioriLauncher" in powershell
     assert '"${NO_COLOR:-}"' in shell
     assert "$env:NO_COLOR" in powershell
     assert "release contains duplicate" in shell
