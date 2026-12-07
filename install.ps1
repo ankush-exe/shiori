@@ -38,8 +38,8 @@ function Get-CompatiblePython {
         $launcherArgs = @()
         if ($candidate.Prefix) { $launcherArgs = @($candidate.Prefix) }
         try {
-            $output = & $launcher @launcherArgs -c 'import sys; print(sys.executable); raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>$null
-            if ($LASTEXITCODE -eq 0 -and $output) { return ([string]$output[-1]).Trim() }
+            $output = @(& $launcher @launcherArgs -c 'import sys; print(sys.executable); raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $output.Count -gt 0) { return ([string]$output[-1]).Trim() }
         } catch { }
     }
     Stop-Install 'Python 3.11 or newer is required. Install Python for your user account, then rerun this script.'

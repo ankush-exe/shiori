@@ -487,7 +487,8 @@ activated=1
 printf '%s\n' "$repository managed-install-v1" > "$managed_marker"
 
 path_config=""
-case "${SHELL##*/}" in
+current_shell=${SHELL:-}
+case "${current_shell##*/}" in
     zsh) path_config="$HOME/.zshrc" ;;
     bash)
         if [ "$system_name" = "Darwin" ]; then
@@ -504,7 +505,7 @@ case ":${PATH:-}:" in
     *)
         if ! grep -Fq '# >>> SHIORI PATH >>>' "$path_config" 2>/dev/null; then
             mkdir -p "$(dirname "$path_config")"
-            if [ "${SHELL##*/}" = "fish" ]; then
+            if [ "${current_shell##*/}" = "fish" ]; then
                 cat >> "$path_config" <<'EOF'
 
 # >>> SHIORI PATH >>>
@@ -523,7 +524,7 @@ esac
 EOF
             fi
         fi
-        if [ "${SHELL##*/}" = "fish" ]; then
+        if [ "${current_shell##*/}" = "fish" ]; then
             printf 'Added %s to %s. Open a new shell or run: fish_add_path "%s"\n' "$user_bin" "$path_config" "$user_bin"
         else
             printf 'Added %s to %s. Open a new shell or run: export PATH="$HOME/.local/bin:$PATH"\n' "$user_bin" "$path_config"

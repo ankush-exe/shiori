@@ -8,7 +8,7 @@ $powerShellHost = (Get-Process -Id $PID).Path
 $launcher = Join-Path $env:USERPROFILE '.local\bin\shiori.cmd'
 
 $firstOutput = (& $powerShellHost -NoProfile -ExecutionPolicy Bypass -File $installer 2>&1 | Out-String)
-if ($LASTEXITCODE -ne 0) { throw 'fresh Windows installation failed' }
+if ($LASTEXITCODE -ne 0) { throw "fresh Windows installation failed: $firstOutput" }
 if ($firstOutput -notmatch 'Enjoying SHIORI\?') { throw 'fresh installation did not show the GitHub star request' }
 if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'managed SHIORI launcher was not installed' }
 $version = (& $launcher --version | Out-String).Trim()
@@ -19,7 +19,7 @@ if ((Get-Content -Raw -LiteralPath $sentinel) -cne 'preserve-me') { throw 'exist
 $previousEnvironment = (Get-Content -Raw -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\NOTCH\current.txt')).Trim()
 
 $secondOutput = (& $powerShellHost -NoProfile -ExecutionPolicy Bypass -File $installer 2>&1 | Out-String)
-if ($LASTEXITCODE -ne 0) { throw 'installer-based update failed' }
+if ($LASTEXITCODE -ne 0) { throw "installer-based update failed: $secondOutput" }
 if ($secondOutput -match 'Enjoying SHIORI\?') { throw 'fresh-install star request appeared during installer update' }
 & $launcher --version *> $null
 if ($LASTEXITCODE -ne 0) { throw 'launcher failed after installer update' }

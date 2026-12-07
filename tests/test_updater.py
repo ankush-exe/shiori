@@ -633,6 +633,7 @@ def test_installer_welcome_and_star_are_fresh_only_and_color_respecting():
     assert "$env:NO_COLOR" in powershell
     assert "release contains duplicate" in shell
     assert "release must contain exactly one source archive" in powershell
+    assert "$output = @(& $launcher" in powershell
     assert 'previous_target/bin/notch' in shell
     assert "Scripts\\notch.exe" in powershell
     assert '"$shiori_launcher" --help' in shell
