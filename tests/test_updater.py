@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -82,28 +83,70 @@ def managed_posix(tmp_path: Path, version="0.9.0"):
     return install
 
 
+def managed_windows(tmp_path: Path, version="0.9.0"):
+    root = tmp_path / "local/Programs/NOTCH"
+    env = root / "versions" / f"venv-{version}-old"
+    (env / "Scripts").mkdir(parents=True)
+    (env / "Scripts/shiori.exe").write_bytes(b"launcher")
+    package = env / "Lib/site-packages/shiori"
+    package.mkdir(parents=True)
+    (root / ".notch-managed").write_text(updater.MARKER)
+    current = root / "current.txt"
+    current.write_text(env.name + "\n", encoding="ascii")
+    home = tmp_path / "user"
+    launcher = home / ".local/bin/shiori.cmd"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(
+        "rem SHIORI-MANAGED-LAUNCHER v1\n"
+        "set NOTCH_INSTALL_ROOT=%LOCALAPPDATA%\\Programs\\NOTCH\n"
+        "current.txt\nversions\\%NOTCH_VERSION%\n"
+    )
+    install = updater.Install("win32", root, launcher, current, env, version)
+    environ = {"LOCALAPPDATA": str(tmp_path / "local"), "USERPROFILE": str(home)}
+    return install, home, environ, package
+
+
+def managed_current_platform(tmp_path: Path, version="0.9.0"):
+    if sys.platform == "win32":
+        return managed_windows(tmp_path, version)
+    install = managed_posix(tmp_path, version)
+    return install, tmp_path, {}, install.active / "site-packages/shiori"
+
+
 def test_install_state_requires_valid_marker_pointer_and_launcher(tmp_path, monkeypatch):
-    install = managed_posix(tmp_path)
+    install, home, environ, package = managed_current_platform(tmp_path)
     monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
-    detected = updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=install.active,
-                                        package_path=install.active / "site-packages/shiori")
+    detected = updater.discover_install(home=home, environ=environ, platform=install.platform,
+                                        runtime_prefix=install.active, package_path=package)
     assert detected.version == "0.9.0"
     assert not list(tmp_path.rglob("*.db"))
     (install.root / ".notch-managed").write_text("unknown")
     with pytest.raises(updater.UpdateError, match="not recognized"):
-        updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=install.active,
-                                 package_path=install.active / "site-packages/shiori")
+        updater.discover_install(home=home, environ=environ, platform=install.platform,
+                                 runtime_prefix=install.active, package_path=package)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX relative symlink targets are tested on POSIX runners")
+def test_posix_relative_pointer_resolves_against_install_root(tmp_path, monkeypatch):
+    install = managed_posix(tmp_path)
+    install.current.unlink()
+    install.current.symlink_to(install.active.name)
+    monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
+    detected = updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=install.active,
+                                        package_path=install.active / "site-packages/shiori")
+    assert detected.active == install.active
 
 
 def test_discovery_rejects_another_python_install_even_if_managed_install_exists(tmp_path, monkeypatch):
-    install = managed_posix(tmp_path)
+    install, home, environ, package = managed_current_platform(tmp_path)
     monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
     with pytest.raises(updater.UpdateError, match="not running from"):
-        updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=tmp_path,
+        updater.discover_install(home=home, environ=environ, platform=install.platform, runtime_prefix=tmp_path,
                                  package_path=tmp_path / "site-packages/shiori")
 
 
 @pytest.mark.parametrize("broken", ["missing-pointer", "invalid-pointer", "missing-launcher", "conflicting-launcher"])
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink layout is tested on POSIX runners")
 def test_incomplete_or_conflicting_posix_install_is_rejected(tmp_path, monkeypatch, broken):
     install = managed_posix(tmp_path)
     monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
@@ -119,6 +162,24 @@ def test_incomplete_or_conflicting_posix_install_is_rejected(tmp_path, monkeypat
     with pytest.raises(updater.UpdateError):
         updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=install.active,
                                  package_path=install.active / "site-packages/shiori")
+
+
+@pytest.mark.parametrize("broken", ["missing-pointer", "invalid-pointer", "missing-launcher", "conflicting-launcher"])
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows pointer and launcher layout is tested on Windows runners")
+def test_incomplete_or_conflicting_windows_install_is_rejected(tmp_path, monkeypatch, broken):
+    install, home, environ, package = managed_windows(tmp_path)
+    monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
+    if broken == "missing-pointer":
+        install.current.unlink()
+    elif broken == "invalid-pointer":
+        install.current.write_text("../../outside\n", encoding="ascii")
+    elif broken == "missing-launcher":
+        install.launcher.unlink()
+    else:
+        install.launcher.write_text("rem unrelated launcher\n")
+    with pytest.raises(updater.UpdateError):
+        updater.discover_install(home=home, environ=environ, platform="win32", runtime_prefix=install.active,
+                                 package_path=package)
 
 
 def test_windows_managed_layout_detection(tmp_path, monkeypatch):
@@ -158,6 +219,7 @@ def test_windows_discovery_rejects_junction_like_environment_alias(tmp_path, mon
                                  runtime_prefix=alias, package_path=alias / "site-packages/shiori")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX environment symlink layout is tested on POSIX runners")
 def test_discovery_rejects_environment_symlink_alias(tmp_path, monkeypatch):
     install = managed_posix(tmp_path)
     alias = install.root / "venv-alias"
@@ -314,8 +376,12 @@ def make_valid_archive(tmp_path, version="1.0.0"):
 def test_valid_archive_and_package_identity_version_build_backend(tmp_path):
     archive, sums = make_valid_archive(tmp_path)
     updater.validate_archive(archive, sums, "1.0.0")
-    for replacement, expected in [(b"name='shiori'", b"name='not-shiori'"),
-                                  (b"__version__ = '1.0.0'", b"__version__ = '9.9.9'")]:
+    for replacement, expected in [
+        (b"name='shiori'", b"name='not-shiori'"),
+        (b"__version__ = '1.0.0'", b"__version__ = '9.9.9'"),
+        (b"build-backend='setuptools.build_meta'", b"build-backend='untrusted.backend'"),
+        (b"setuptools==80.9.0", b"setuptools==80.8.0"),
+    ]:
         changed = tmp_path / "changed.tar.gz"
         with tarfile.open(archive, "r:gz") as source, tarfile.open(changed, "w:gz") as target:
             for member in source.getmembers():
@@ -326,7 +392,7 @@ def test_valid_archive_and_package_identity_version_build_backend(tmp_path):
                 target.addfile(member, io.BytesIO(data) if data is not None else None)
         changed_sums = tmp_path / "changed.SHA256SUMS"
         changed_sums.write_text(f"{hashlib.sha256(changed.read_bytes()).hexdigest()}  shiori-1.0.0.tar.gz\n")
-        changed.rename(tmp_path / "shiori-1.0.0.tar.gz")
+        os.replace(changed, archive)
         with pytest.raises(updater.UpdateError): updater.validate_archive(tmp_path / "shiori-1.0.0.tar.gz", changed_sums, "1.0.0")
         archive, sums = make_valid_archive(tmp_path)
 
@@ -365,14 +431,15 @@ def test_check_current_downgrade_decline_and_yes(monkeypatch):
 
 
 def test_install_state_recognizes_notch_era_marker(tmp_path, monkeypatch):
-    managed_posix(tmp_path)
-    (tmp_path / ".local/opt/notch/.notch-managed").write_text("ankush-exe/notch managed-install-v1")
+    install, home, environ, package = managed_current_platform(tmp_path)
+    (install.root / ".notch-managed").write_text("ankush-exe/notch managed-install-v1")
     monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
-    install = updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=tmp_path / ".local/opt/notch/venv-0.9.0-old",
-                                       package_path=tmp_path / ".local/opt/notch/venv-0.9.0-old/site-packages/shiori")
+    install = updater.discover_install(home=home, environ=environ, platform=install.platform,
+                                       runtime_prefix=install.active, package_path=package)
     assert install.version == "0.9.0"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink activation is tested on POSIX runners")
 def test_posix_pointer_activation_is_an_atomic_symlink_replacement(tmp_path):
     install = managed_posix(tmp_path)
     before = install.current.resolve()
@@ -396,9 +463,18 @@ def test_windows_pointer_activation_replaces_regular_pointer(tmp_path):
 
 
 def test_update_activation_success_and_rollback_preserve_previous_environment(tmp_path, monkeypatch):
-    import subprocess
-    install = managed_posix(tmp_path, "0.9.0")
-    old_active = install.current.resolve()
+    if sys.platform == "win32":
+        install, _, _, _ = managed_windows(tmp_path, "0.9.0")
+    else:
+        install = managed_posix(tmp_path, "0.9.0")
+    old_active = install.active
+
+    def active_target():
+        if install.platform == "win32":
+            return install.current.read_text(encoding="ascii").strip()
+        return install.current.resolve()
+
+    old_pointer = old_active.name if install.platform == "win32" else str(old_active)
     archive, sums = make_valid_archive(tmp_path, "1.0.0")
     files = {f"https://github.com/{updater.REPOSITORY}/releases/download/v1.0.0/shiori-1.0.0.tar.gz": archive.read_bytes(),
              f"https://github.com/{updater.REPOSITORY}/releases/download/v1.0.0/SHA256SUMS": sums.read_bytes()}
@@ -406,29 +482,35 @@ def test_update_activation_success_and_rollback_preserve_previous_environment(tm
     def fake_process(command, **kwargs):
         if command[1:3] == ["-m", "venv"]:
             env = Path(command[3])
-            (env / "bin").mkdir(parents=True)
-            (env / "bin/shiori").write_text("")
+            executable_dir = "Scripts" if install.platform == "win32" else "bin"
+            (env / executable_dir).mkdir(parents=True)
+            (env / executable_dir / ("shiori.exe" if install.platform == "win32" else "shiori")).write_text("")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
     monkeypatch.setattr(updater.subprocess, "run", fake_process)
     outputs = {"fail": False}
     def launcher(current, *args):
-        version = "1.0.0" if current.current.resolve() != old_active else "0.9.0"
+        current_target = active_target()
+        version = "0.9.0" if current_target in (old_pointer, old_active) else "1.0.0"
         if outputs["fail"] and version == "1.0.0": raise RuntimeError("mock post-switch check failure")
         return subprocess.CompletedProcess([], 0, stdout=f"shiori {version}\n", stderr="")
     monkeypatch.setattr(updater, "_run_launcher", launcher)
     updater.perform_update(install, {"version": "1.0.0", "archive_name": "shiori-1.0.0.tar.gz",
                                      "archive_url": next(iter(files)), "sums_url": list(files)[1]}, opener=opener,
                           work_dir=tmp_path, python="python")
-    new_active = install.current.resolve()
-    assert new_active != old_active and old_active.exists()
-    install.current.unlink()
-    install.current.symlink_to(old_active)
+    assert active_target() != (old_active if install.platform != "win32" else old_active.name)
+    assert old_active.exists()
+    if install.platform == "win32":
+        install.current.write_text(old_active.name + "\n", encoding="ascii")
+    else:
+        install.current.unlink()
+        install.current.symlink_to(old_active)
     outputs["fail"] = True
     with pytest.raises(updater.UpdateError, match="previous version restored and verified"):
         updater.perform_update(install, {"version": "1.0.0", "archive_name": "shiori-1.0.0.tar.gz",
                                          "archive_url": next(iter(files)), "sums_url": list(files)[1]}, opener=opener,
                               work_dir=tmp_path, python="python")
-    assert install.current.resolve() == old_active and old_active.exists()
+    assert active_target() == (old_active if install.platform != "win32" else old_active.name)
+    assert old_active.exists()
 
 
 def test_installer_welcome_and_star_are_fresh_only_and_color_respecting():
