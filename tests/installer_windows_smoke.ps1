@@ -7,9 +7,19 @@ $installer = Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1'
 $powerShellHost = (Get-Process -Id $PID).Path
 $launcher = Join-Path $env:USERPROFILE '.local\bin\shiori.cmd'
 
-$firstOutput = (& $powerShellHost -NoProfile -ExecutionPolicy Bypass -File $installer 2>&1 | Out-String)
+$originalPath = $env:PATH
+$installedShiori = Get-Command shiori -ErrorAction SilentlyContinue
+if ($installedShiori -and $installedShiori.Source) {
+    $shioriCommandDirectory = Split-Path -Parent $installedShiori.Source
+    $env:PATH = (($originalPath -split ';' | Where-Object { $_.TrimEnd('\') -ine $shioriCommandDirectory.TrimEnd('\') }) -join ';')
+}
+try {
+    $firstOutput = (& $powerShellHost -NoProfile -ExecutionPolicy Bypass -File $installer 2>&1 | Out-String)
+} finally {
+    $env:PATH = $originalPath
+}
 if ($LASTEXITCODE -ne 0) { throw "fresh Windows installation failed: $firstOutput" }
-if ($firstOutput -notmatch 'Enjoying SHIORI\?') { throw 'fresh installation did not show the GitHub star request' }
+if ($firstOutput -notmatch 'Enjoying SHIORI\?') { throw "fresh installation did not show the GitHub star request. Captured output: $firstOutput" }
 if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'managed SHIORI launcher was not installed' }
 $version = (& $launcher --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $version -notmatch '^shiori [0-9]+\.[0-9]+\.[0-9]+$') { throw 'installed launcher version check failed' }
