@@ -408,8 +408,12 @@ if not defined NOTCH_VERSION (
     $Activated = $true
     $verificationError = $null
     try {
-        $actualVersion = (& $ShioriLauncherPath --version | Select-Object -First 1) -join ''
-        if ($LASTEXITCODE -ne 0 -or $actualVersion.Trim() -cne "shiori $ReleaseVersion") { throw 'version check failed' }
+        $actualVersionOutput = & $ShioriLauncherPath --version
+        $actualVersionExitCode = $LASTEXITCODE
+        $actualVersion = (($actualVersionOutput | Select-Object -First 1) -join '').Trim()
+        if ($actualVersionExitCode -ne 0 -or $actualVersion -cne "shiori $ReleaseVersion") {
+            throw "version check failed (exit $actualVersionExitCode; received '$actualVersion'; expected 'shiori $ReleaseVersion')"
+        }
         & $ShioriLauncherPath --help *> $null
         if ($LASTEXITCODE -ne 0) { throw 'CLI health check failed' }
     } catch { $verificationError = $_ }
@@ -423,7 +427,10 @@ if not defined NOTCH_VERSION (
                 } else {
                     $restored = (& $ShioriLauncherPath --version | Select-Object -First 1) -join ''
                 }
-                if ($LASTEXITCODE -ne 0 -or $restored.Trim() -cne $previousVersion) { throw 'the old version did not verify' }
+                $rollbackExitCode = $LASTEXITCODE
+                if ($rollbackExitCode -ne 0 -or $restored.Trim() -cne $previousVersion) {
+                    throw "the old version did not verify (exit $rollbackExitCode; received '$($restored.Trim())'; expected '$previousVersion')"
+                }
                 Remove-Item -LiteralPath $FailedPointerBackup -Force -ErrorAction SilentlyContinue
             } catch { Stop-Install "activation failed ($verificationError); rollback could not be verified: $_" }
             if ($previousExecutable -match '\\notch\.exe$' -and -not $existingShioriLauncher) {
