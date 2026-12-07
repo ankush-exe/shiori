@@ -1,0 +1,458 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from shiori import updater
+
+
+def release(version="1.2.3", *, draft=False, prerelease=False, assets=None):
+    base = f"https://github.com/{updater.REPOSITORY}/releases/download/v{version}/"
+    archive = f"shiori-{version}.tar.gz"
+    return {"tag_name": f"v{version}", "draft": draft, "prerelease": prerelease,
+            "assets": assets if assets is not None else [{"name": archive, "browser_download_url": base + archive},
+                                                          {"name": "SHA256SUMS", "browser_download_url": base + "SHA256SUMS"}]}
+
+
+class Response:
+    def __init__(self, body): self.body = body
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def read(self, size=-1):
+        if size < 0:
+            body, self.body = self.body, b""
+            return body
+        body, self.body = self.body[:size], self.body[size:]
+        return body
+
+
+def test_semantic_versions_and_malformed_values():
+    assert updater._version("0.10.0") > updater._version("0.9.9")
+    with pytest.raises(updater.UpdateError): updater._version("v1.2.3")
+    with pytest.raises(updater.UpdateError): updater._version("1.2.3-rc.1")
+
+
+def test_release_metadata_validation_and_api_errors():
+    assert updater.latest_release(opener=lambda *a, **k: Response(json.dumps(release()).encode()))["version"] == "1.2.3"
+    for payload in (release(draft=True), release(prerelease=True)):
+        with pytest.raises(updater.UpdateError):
+            updater.latest_release(opener=lambda *a, **k: Response(json.dumps(payload).encode()))
+    malformed = release(assets=[])
+    with pytest.raises(updater.UpdateError, match="assets"):
+        updater.latest_release(opener=lambda *a, **k: Response(json.dumps(malformed).encode()))
+    def limited(*a, **k): raise urllib.error.HTTPError("url", 403, "limited", {}, None)
+    with pytest.raises(updater.UpdateError, match="rate-limited"):
+        updater.latest_release(opener=limited)
+    with pytest.raises(updater.UpdateError):
+        updater.latest_release(opener=lambda *a, **k: Response(b"{"))
+
+
+def test_redirect_handler_rejects_tls_downgrade_and_credentials():
+    handler = updater._HTTPSOnlyRedirectHandler()
+    request = updater.urllib.request.Request("https://github.com/release")
+    with pytest.raises(updater.UpdateError, match="not HTTPS"):
+        handler.redirect_request(request, None, 302, "Found", {}, "http://example.invalid/file")
+    with pytest.raises(updater.UpdateError, match="not HTTPS"):
+        handler.redirect_request(request, None, 302, "Found", {}, "https://user:pass@example.invalid/file")
+
+
+def managed_posix(tmp_path: Path, version="0.9.0"):
+    root = tmp_path / ".local/opt/notch"
+    env = root / f"venv-{version}-old"
+    (env / "bin").mkdir(parents=True)
+    launcher = tmp_path / ".local/bin/shiori"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text('#!/bin/sh\n# SHIORI-MANAGED-LAUNCHER v1\nexec "$HOME/.local/opt/notch/current/bin/shiori" "$@"\n')
+    (root / ".notch-managed").write_text(updater.MARKER)
+    (env / "bin/shiori").write_text("")
+    (env / "site-packages/shiori").mkdir(parents=True)
+    current = root / "current"
+    current.symlink_to(env)
+    install = updater.Install("linux", root, launcher, current, env, version)
+    return install
+
+
+def test_install_state_requires_valid_marker_pointer_and_launcher(tmp_path, monkeypatch):
+    install = managed_posix(tmp_path)
+    monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
+    detected = updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=install.active,
+                                        package_path=install.active / "site-packages/shiori")
+    assert detected.version == "0.9.0"
+    assert not list(tmp_path.rglob("*.db"))
+    (install.root / ".notch-managed").write_text("unknown")
+    with pytest.raises(updater.UpdateError, match="not recognized"):
+        updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=install.active,
+                                 package_path=install.active / "site-packages/shiori")
+
+
+def test_discovery_rejects_another_python_install_even_if_managed_install_exists(tmp_path, monkeypatch):
+    install = managed_posix(tmp_path)
+    monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
+    with pytest.raises(updater.UpdateError, match="not running from"):
+        updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=tmp_path,
+                                 package_path=tmp_path / "site-packages/shiori")
+
+
+@pytest.mark.parametrize("broken", ["missing-pointer", "invalid-pointer", "missing-launcher", "conflicting-launcher"])
+def test_incomplete_or_conflicting_posix_install_is_rejected(tmp_path, monkeypatch, broken):
+    install = managed_posix(tmp_path)
+    monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
+    if broken == "missing-pointer":
+        install.current.unlink()
+    elif broken == "invalid-pointer":
+        install.current.unlink()
+        install.current.symlink_to(tmp_path / "elsewhere")
+    elif broken == "missing-launcher":
+        install.launcher.unlink()
+    else:
+        install.launcher.write_text("#!/bin/sh\necho unrelated\n")
+    with pytest.raises(updater.UpdateError):
+        updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=install.active,
+                                 package_path=install.active / "site-packages/shiori")
+
+
+def test_windows_managed_layout_detection(tmp_path, monkeypatch):
+    root = tmp_path / "local/Programs/NOTCH"
+    env = root / "versions/venv-0.9.0-old"
+    (env / "Scripts").mkdir(parents=True)
+    (env / "Scripts/shiori.exe").write_bytes(b"launcher")
+    (env / "site-packages/shiori").mkdir(parents=True)
+    (root / ".notch-managed").parent.mkdir(parents=True, exist_ok=True)
+    (root / ".notch-managed").write_text(updater.MARKER)
+    (root / "current.txt").write_text("venv-0.9.0-old\n")
+    home = tmp_path / "user"
+    launcher = home / ".local/bin/shiori.cmd"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("rem SHIORI-MANAGED-LAUNCHER v1\nset NOTCH_INSTALL_ROOT=%LOCALAPPDATA%\\Programs\\NOTCH\ncurrent.txt\nversions\\%NOTCH_VERSION%\n")
+    monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
+    found = updater.discover_install(home=home, environ={"LOCALAPPDATA": str(tmp_path / "local"), "USERPROFILE": str(home)}, platform="win32",
+                                     runtime_prefix=env, package_path=env / "site-packages/shiori")
+    assert found.platform == "win32" and found.active == env and found.version == "0.9.0"
+
+
+def test_windows_discovery_rejects_junction_like_environment_alias(tmp_path, monkeypatch):
+    root = tmp_path / "local/Programs/NOTCH"
+    old = root / "versions/venv-0.9.0-old"
+    (old / "Scripts").mkdir(parents=True)
+    (old / "Scripts/shiori.exe").write_bytes(b"launcher")
+    alias = root / "versions/venv-0.9.0-alias"
+    alias.symlink_to(old, target_is_directory=True)
+    (root / ".notch-managed").write_text(updater.MARKER)
+    (root / "current.txt").write_text(alias.name)
+    home = tmp_path / "user"
+    launcher = home / ".local/bin/shiori.cmd"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("rem SHIORI-MANAGED-LAUNCHER v1\nset NOTCH_INSTALL_ROOT=%LOCALAPPDATA%\\Programs\\NOTCH\ncurrent.txt\nversions\\%NOTCH_VERSION%\n")
+    with pytest.raises(updater.UpdateError, match="resolves outside"):
+        updater.discover_install(home=home, environ={"LOCALAPPDATA": str(tmp_path / "local"), "USERPROFILE": str(home)}, platform="win32",
+                                 runtime_prefix=alias, package_path=alias / "site-packages/shiori")
+
+
+def test_discovery_rejects_environment_symlink_alias(tmp_path, monkeypatch):
+    install = managed_posix(tmp_path)
+    alias = install.root / "venv-alias"
+    alias.symlink_to(install.active, target_is_directory=True)
+    install.current.unlink()
+    install.current.symlink_to(alias)
+    with pytest.raises(updater.UpdateError, match="unexpected location"):
+        updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=install.active,
+                                 package_path=install.active / "site-packages/shiori")
+
+
+def test_update_lock_serializes_and_releases(tmp_path):
+    root = tmp_path / "managed"
+    root.mkdir()
+    block = f"with _update_lock(Path({str(root)!r})):\n    pass"
+    code = "from pathlib import Path; from shiori.updater import _update_lock; exec(" + repr(block) + ")"
+    with updater._update_lock(root):
+        busy = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[1], capture_output=True, text=True)
+        assert busy.returncode != 0 and "installation or update is in progress" in busy.stderr
+    released = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[1], capture_output=True, text=True)
+    assert released.returncode == 0, released.stderr
+    assert (tmp_path / "managed.install.lock").is_file()
+
+
+def test_update_lock_is_released_when_holder_process_terminates(tmp_path):
+    root = tmp_path / "managed"
+    root.mkdir()
+    ready = tmp_path / "ready"
+    block = f"with _update_lock(Path({str(root)!r})):\n    Path({str(ready)!r}).write_text('locked')\n    time.sleep(60)"
+    code = "from pathlib import Path; import time; from shiori.updater import _update_lock; exec(" + repr(block) + ")"
+    holder = subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).parents[1], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            if ready.exists():
+                break
+            if holder.poll() is not None:
+                pytest.fail("lock holder exited before acquiring the lock")
+            time.sleep(0.02)
+        assert ready.exists()
+        holder.terminate()
+        holder.wait(timeout=5)
+        with updater._update_lock(root):
+            pass
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=5)
+
+
+def test_posix_installer_flock_protocol_interoperates_with_updater(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("POSIX installer lock protocol runs on macOS, Linux, and WSL")
+    root = tmp_path / "managed"
+    root.mkdir()
+    lock_path = root.parent / "managed.install.lock"
+    block = (
+        f"fd = os.open({str(lock_path)!r}, os.O_CREAT | os.O_RDWR, 0o600)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "print('LOCKED', flush=True)\nsys.stdin.buffer.read()\n"
+    )
+    code = "import fcntl, os, sys; exec(" + repr(block) + ")"
+    holder = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "LOCKED"
+        with pytest.raises(updater.UpdateError, match="in progress"):
+            with updater._update_lock(root):
+                pass
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.close()
+        holder.wait(timeout=5)
+    with updater._update_lock(root):
+        pass
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows FileStream lock interoperability requires Windows")
+def test_windows_installer_file_lock_protocol_interoperates_with_updater(tmp_path):
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if not powershell:
+        pytest.skip("PowerShell is not installed")
+    root = tmp_path / "managed"
+    root.mkdir()
+    lock_path = root.parent / "managed.install.lock"
+    escaped = str(lock_path).replace("'", "''")
+    busy_script = tmp_path / "busy.ps1"
+    busy_script.write_text(
+        f"$s=[IO.File]::Open('{escaped}',[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite); "
+        "if ($s.Length -eq 0) {$s.SetLength(1)}; try {$s.Lock(0,1); $s.Unlock(0,1); exit 0} "
+        "catch {exit 9} finally {$s.Dispose()}"
+    )
+    with updater._update_lock(root):
+        busy = subprocess.run([powershell, "-NoProfile", "-File", str(busy_script)], capture_output=True, text=True)
+        assert busy.returncode == 9
+
+
+@pytest.mark.parametrize("kind", ["traversal", "duplicate", "symlink", "special", "bad-root"])
+def test_archive_rejects_unsafe_or_conflicting_members(tmp_path, kind):
+    version = "1.2.3"
+    archive, sums = tmp_path / "archive.tar.gz", tmp_path / "SHA256SUMS"
+    with tarfile.open(archive, "w:gz") as tar:
+        members = ["shiori-1.2.3/pyproject.toml", "shiori-1.2.3/shiori/__init__.py"]
+        if kind == "traversal": members.append("shiori-1.2.3/../evil")
+        if kind == "duplicate": members.append(members[0])
+        if kind == "bad-root": members[0] = "other/pyproject.toml"
+        for name in members:
+            info = tarfile.TarInfo(name)
+            if kind == "symlink" and name.endswith("__init__.py"):
+                info.type = tarfile.SYMTYPE
+                info.linkname = "../../evil"
+                tar.addfile(info)
+                continue
+            if kind == "special" and name.endswith("__init__.py"):
+                info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+                continue
+            body = b"[project]\nname='shiori'\n" if name.endswith("pyproject.toml") else b"__version__ = '1.2.3'\n"
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    sums.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  shiori-{version}.tar.gz\n")
+    with pytest.raises(updater.UpdateError): updater.validate_archive(archive, sums, version)
+
+
+def test_archive_checksum_mismatch(tmp_path):
+    archive, sums = tmp_path / "a", tmp_path / "s"
+    archive.write_bytes(b"not an archive")
+    sums.write_text("0" * 64 + "  shiori-1.2.3.tar.gz\n")
+    with pytest.raises(updater.UpdateError, match="SHA-256"):
+        updater.validate_archive(archive, sums, "1.2.3")
+
+
+def make_valid_archive(tmp_path, version="1.0.0"):
+    archive = tmp_path / f"shiori-{version}.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        contents = {
+            f"shiori-{version}/shiori/__init__.py": f"__version__ = '{version}'\n".encode(),
+            f"shiori-{version}/pyproject.toml": (
+                "[build-system]\nrequires=['setuptools==80.9.0']\nbuild-backend='setuptools.build_meta'\n"
+                "[project]\nname='shiori'\ndynamic=['version']\nrequires-python='>=3.11'\n"
+                "dependencies=['textual>=0.58,<2','typer>=0.15,<0.16']\n"
+                "[project.scripts]\nshiori='shiori.main:main'\n"
+            ).encode(),
+        }
+        for name, body in contents.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    sums = tmp_path / "SHA256SUMS"
+    sums.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+    return archive, sums
+
+
+def test_valid_archive_and_package_identity_version_build_backend(tmp_path):
+    archive, sums = make_valid_archive(tmp_path)
+    updater.validate_archive(archive, sums, "1.0.0")
+    for replacement, expected in [(b"name='shiori'", b"name='not-shiori'"),
+                                  (b"__version__ = '1.0.0'", b"__version__ = '9.9.9'")]:
+        changed = tmp_path / "changed.tar.gz"
+        with tarfile.open(archive, "r:gz") as source, tarfile.open(changed, "w:gz") as target:
+            for member in source.getmembers():
+                data = source.extractfile(member).read() if member.isfile() else None
+                if data and replacement in data:
+                    data = data.replace(replacement, expected)
+                    member.size = len(data)
+                target.addfile(member, io.BytesIO(data) if data is not None else None)
+        changed_sums = tmp_path / "changed.SHA256SUMS"
+        changed_sums.write_text(f"{hashlib.sha256(changed.read_bytes()).hexdigest()}  shiori-1.0.0.tar.gz\n")
+        changed.rename(tmp_path / "shiori-1.0.0.tar.gz")
+        with pytest.raises(updater.UpdateError): updater.validate_archive(tmp_path / "shiori-1.0.0.tar.gz", changed_sums, "1.0.0")
+        archive, sums = make_valid_archive(tmp_path)
+
+
+def test_download_interruption_is_reported_and_partial_file_removed(tmp_path):
+    destination = tmp_path / "partial"
+    def broken(*args, **kwargs):
+        class Partial(Response):
+            def read(self, size=-1):
+                if not hasattr(self, "done"):
+                    self.done = True
+                    return b"partial"
+                raise OSError("connection interrupted")
+        return Partial(b"")
+    with pytest.raises(updater.UpdateError, match="download failed"):
+        updater._download("https://example.invalid/file", destination, opener=broken)
+    assert not destination.exists()
+
+
+def test_check_current_downgrade_decline_and_yes(monkeypatch):
+    install = updater.Install("linux", Path("/install"), Path("/launcher"), Path("/current"), Path("/env"), "1.2.0")
+    monkeypatch.setattr(updater, "discover_install", lambda: install)
+    monkeypatch.setattr(updater, "latest_release", lambda: {"version": "1.2.0"})
+    assert "up to date" in updater.run_update(check=True)
+    monkeypatch.setattr(updater, "latest_release", lambda: {"version": "1.1.9"})
+    assert "newer than the latest stable" in updater.run_update()
+    assert "no downgrade" in updater.run_update(check=True)
+    monkeypatch.setattr(updater, "latest_release", lambda: {"version": "1.3.0"})
+    assert updater.run_update(check=True).startswith("SHIORI 1.3.0 is available")
+    assert updater.run_update(confirm=lambda _: False) == "Update cancelled."
+    confirmed = []
+    monkeypatch.setattr(updater, "perform_update", lambda *a, **k: confirmed.append(True))
+    assert "updated" in updater.run_update(confirm=lambda prompt: prompt.startswith("Update SHIORI 1.2.0"))
+    assert confirmed == [True]
+    assert "updated" in updater.run_update(yes=True, confirm=lambda _: pytest.fail("--yes must not prompt"))
+
+
+def test_install_state_recognizes_notch_era_marker(tmp_path, monkeypatch):
+    managed_posix(tmp_path)
+    (tmp_path / ".local/opt/notch/.notch-managed").write_text("ankush-exe/notch managed-install-v1")
+    monkeypatch.setattr(updater, "_run_launcher", lambda i, *a: type("R", (), {"stdout": "shiori 0.9.0\n"})())
+    install = updater.discover_install(home=tmp_path, environ={}, platform="linux", runtime_prefix=tmp_path / ".local/opt/notch/venv-0.9.0-old",
+                                       package_path=tmp_path / ".local/opt/notch/venv-0.9.0-old/site-packages/shiori")
+    assert install.version == "0.9.0"
+
+
+def test_posix_pointer_activation_is_an_atomic_symlink_replacement(tmp_path):
+    install = managed_posix(tmp_path)
+    before = install.current.resolve()
+    updater._activate(install, str(install.root / "venv-1.0.0-new"), "test")
+    assert install.current.is_symlink()
+    assert install.current.resolve() == install.root / "venv-1.0.0-new"
+    assert before.exists()
+    assert not (install.root / ".current.test.tmp").exists()
+
+
+def test_windows_pointer_activation_replaces_regular_pointer(tmp_path):
+    root = tmp_path / "Programs/NOTCH"
+    root.mkdir(parents=True)
+    current = root / "current.txt"
+    current.write_text("venv-0.9.0-old\n")
+    install = updater.Install("win32", root, tmp_path / "shiori.cmd", current,
+                              root / "versions/venv-0.9.0-old", "0.9.0")
+    updater._activate(install, "venv-1.0.0-new", "test")
+    assert current.read_text(encoding="ascii").strip() == "venv-1.0.0-new"
+    assert not current.is_symlink()
+
+
+def test_update_activation_success_and_rollback_preserve_previous_environment(tmp_path, monkeypatch):
+    import subprocess
+    install = managed_posix(tmp_path, "0.9.0")
+    old_active = install.current.resolve()
+    archive, sums = make_valid_archive(tmp_path, "1.0.0")
+    files = {f"https://github.com/{updater.REPOSITORY}/releases/download/v1.0.0/shiori-1.0.0.tar.gz": archive.read_bytes(),
+             f"https://github.com/{updater.REPOSITORY}/releases/download/v1.0.0/SHA256SUMS": sums.read_bytes()}
+    def opener(request, timeout): return Response(files[request.full_url])
+    def fake_process(command, **kwargs):
+        if command[1:3] == ["-m", "venv"]:
+            env = Path(command[3])
+            (env / "bin").mkdir(parents=True)
+            (env / "bin/shiori").write_text("")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+    monkeypatch.setattr(updater.subprocess, "run", fake_process)
+    outputs = {"fail": False}
+    def launcher(current, *args):
+        version = "1.0.0" if current.current.resolve() != old_active else "0.9.0"
+        if outputs["fail"] and version == "1.0.0": raise RuntimeError("mock post-switch check failure")
+        return subprocess.CompletedProcess([], 0, stdout=f"shiori {version}\n", stderr="")
+    monkeypatch.setattr(updater, "_run_launcher", launcher)
+    updater.perform_update(install, {"version": "1.0.0", "archive_name": "shiori-1.0.0.tar.gz",
+                                     "archive_url": next(iter(files)), "sums_url": list(files)[1]}, opener=opener,
+                          work_dir=tmp_path, python="python")
+    new_active = install.current.resolve()
+    assert new_active != old_active and old_active.exists()
+    install.current.unlink()
+    install.current.symlink_to(old_active)
+    outputs["fail"] = True
+    with pytest.raises(updater.UpdateError, match="previous version restored and verified"):
+        updater.perform_update(install, {"version": "1.0.0", "archive_name": "shiori-1.0.0.tar.gz",
+                                         "archive_url": next(iter(files)), "sums_url": list(files)[1]}, opener=opener,
+                              work_dir=tmp_path, python="python")
+    assert install.current.resolve() == old_active and old_active.exists()
+
+
+def test_installer_welcome_and_star_are_fresh_only_and_color_respecting():
+    shell = (Path(__file__).parents[1] / "install.sh").read_text(encoding="utf-8")
+    powershell = (Path(__file__).parents[1] / "install.ps1").read_text(encoding="utf-8")
+    for source in (shell, powershell):
+        assert "SHIORI installed successfully" in source
+        assert "Enjoying SHIORI?" in source
+        assert "shiori update" in source
+    assert 'if [ "$fresh_install" -eq 1 ]' in shell
+    assert "if ($FreshInstall)" in powershell
+    assert "is a link or reparse point; refusing to modify it" in powershell
+    assert "$currentItem = Get-Item -LiteralPath $currentFile -Force -ErrorAction SilentlyContinue" in powershell
+    assert "[IO.File]::Replace($ShioriLauncherTemp, $ShioriLauncherPath, $null)" in powershell
+    assert '"${NO_COLOR:-}"' in shell
+    assert "$env:NO_COLOR" in powershell
+    assert "release contains duplicate" in shell
+    assert "release must contain exactly one source archive" in powershell
+    assert 'previous_target/bin/notch' in shell
+    assert "Scripts\\notch.exe" in powershell
+    assert '"$shiori_launcher" --help' in shell
+    assert '& $ShioriLauncherPath --help' in powershell
+    assert 'notch.install.lock' in shell and 'notch.install.lock' in powershell
+    assert 'fcntl.flock' in shell and 'exec 9>&-' in shell
+    assert '$LockStream.Lock(0, 1)' in powershell and '$LockStream.Unlock(0, 1)' in powershell
+    assert shell.index('LOCKED) lock_acquired=1') < shell.index('# Classify only after acquiring the shared lock')
+    assert powershell.index('$LockAcquired = $true') < powershell.index('# Classify after locking')
