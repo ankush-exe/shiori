@@ -6,7 +6,7 @@ A keyboard-first terminal workspace for capturing, organizing and retrieving per
 
 ## Requirements and platform targets
 
-- The Python package requires Python 3.11 or newer (`requires-python = ">=3.11"`).
+- SHIORI 0.4.0 requires Python 3.11 or newer (`requires-python = ">=3.11"`).
 - SQLite must have FTS5 enabled; the application checks it while initializing the database.
 - `install.sh` targets macOS, Linux and WSL. `install.ps1` targets Windows PowerShell. These are installer targets, not a declaration that all platforms have been tested. This development environment has exercised macOS only; Linux, WSL and Windows still need host validation.
 
@@ -24,7 +24,7 @@ The installer requires `curl`, Python 3.11 or newer, and a Python build with SQL
 irm https://raw.githubusercontent.com/ankush-exe/shiori/main/install.ps1 | iex
 ```
 
-The installers use an isolated environment in a user-owned directory and do not require administrator privileges. They validate the stable GitHub release metadata, source archive SHA256, package name and version before activation. On macOS/Linux/WSL, the launcher is in `~/.local/bin`; Windows uses `%USERPROFILE%\.local\bin`. Open a new terminal if the installer added that directory to PATH.
+The installers use an isolated environment in a user-owned directory and do not require administrator privileges. They validate stable GitHub release metadata, the source archive SHA256, package identity, and version before activation. On macOS/Linux/WSL, the launcher is in `~/.local/bin`; Windows uses `%USERPROFILE%\.local\bin`. Open a new terminal if the installer added that directory to PATH.
 
 On POSIX systems, set `SHIORI_PYTHON=/path/to/python3.11` to select an interpreter. On Windows, the installer searches the Python launcher and user-installed Python commands for version 3.11 or newer. After installation, open a terminal and verify the command, then launch SHIORI:
 
@@ -33,15 +33,27 @@ shiori --version
 shiori
 ```
 
-Run the same install command again to update to the latest stable release. To uninstall, remove the launcher as described in [Uninstall](#uninstall); installed environments and notes are retained.
+### Update SHIORI
 
-The release must contain `shiori-<version>.tar.gz` and `SHA256SUMS`. Existing NOTCH managed environments are retained, and an unsuccessful install leaves the previous active version in place. The installer reuses the prior per-user application directory so it can upgrade an existing installation safely.
+The native updater supports installations created by the official installers. It selects the latest stable GitHub release and compares semantic versions, so it will not downgrade or reinstall the same version.
 
-The currently published `v0.2.0` release is the legacy NOTCH release and contains `notch-0.2.0.tar.gz`. The SHIORI installers reject it because its archive and package identity do not match. SHIORI `0.3.0` requires a `shiori-0.3.0.tar.gz` archive and matching `SHA256SUMS`. The existing `v0.2.0` release and tag remain unchanged.
+```sh
+shiori update          # show the update and ask before installing
+shiori update --check  # check only; no download or installation
+shiori update --yes    # update without prompting
+```
+
+After confirmation, SHIORI validates the release metadata, official asset URLs, archive structure, package identity/version, and SHA256 checksum. It installs into a separate environment, verifies dependencies and SQLite FTS5, switches the managed version pointer, and checks the actual launcher with `--version` and harmless `--help`. If post-switch verification fails, it restores the previous pointer and verifies the old version. Installers and the native updater share an operating system lock; if another operation is active, wait for it to finish and retry. The lock is released automatically when its process exits. Existing environments are retained.
+
+The updater does not manage pip, editable, manually-created virtualenv, or otherwise unmanaged installations. If it cannot match the official managed marker, launcher, active pointer, and running environment, it refuses to guess; run the official installer command above to repair or update such an installation. Re-running the installer also updates the latest stable release. To uninstall, remove the launcher as described in [Uninstall](#uninstall); installed environments and notes are retained.
+
+The release must contain `shiori-<version>.tar.gz` and `SHA256SUMS`. The checksum manifest is downloaded from the same GitHub release as the archive; it detects archive corruption or mismatch but does not independently authenticate release metadata. Existing NOTCH managed environments are retained, and unsuccessful staging leaves the previous active environment available.
+
+The legacy `v0.2.0` NOTCH release is rejected because its archive and package identity do not match SHIORI. SHIORI releases require a matching `shiori-<version>.tar.gz` archive and `SHA256SUMS`.
 
 ## Upgrade from NOTCH
 
-Install SHIORI with the command above. Existing notes remain available through SHIORI after upgrade. The installer keeps old version environments and does not move, overwrite or delete the database.
+Install SHIORI with the command above. Existing notes remain available through SHIORI after upgrade. The installer and native updater keep old version environments and do not move, overwrite, initialize, or delete the database.
 
 The legacy database filename remains `notch.db`. If a database is found at the previous NOTCH path, SHIORI continues using it. If both the old NOTCH path and new SHIORI path contain database files, startup stops and prints both locations; select one explicitly with `--db PATH`. It will not pick a database or merge files automatically. Schema migrations remain transactional.
 
@@ -141,6 +153,10 @@ Remove-Item "$HOME\.local\bin\shiori.cmd" -ErrorAction SilentlyContinue
 ```
 
 Existing application environments and database files are retained. Remove database files separately only when you intend to permanently delete your notes. Remove the installer-managed PATH entry only if no other commands use that directory.
+
+## Platform verification
+
+CI runs the automated suite on macOS, Ubuntu, and Windows with Python 3.11–3.13. WSL is an installer target and uses the Linux updater path; it is not a separate CI host. Local development and verification for this version have been performed on macOS. CI coverage does not replace testing on every supported shell, PowerShell edition, filesystem, or WSL configuration.
 
 ## Tests and architecture
 

@@ -6,6 +6,7 @@
 - `shiori/tui`: a keyboard-only, two-panel Textual explorer and Markdown editor. Note creation and rename happen inline; search is opened on demand. The app starts Textual with mouse reporting disabled.
 - `shiori/core`: shared note, tree, search, organization, and export operations.
 - `shiori/db`: SQLite connections, legacy NOTCH database discovery and transactional, versioned migrations.
+- `shiori/updater.py`: official release discovery and validation, installer-managed layout recognition, isolated environment staging, pointer activation, post-activation checks, and rollback. It does not import or open the database layer.
 - `shiori/models.py`: immutable workspace, tree-node, and note records.
 
 SQLite is the source of truth. The V1 note operations remain available and the CLI and TUI share those core services.
@@ -34,3 +35,9 @@ Quick capture, note editing and viewing, tags, collections, pinning, literal FTS
 ## Current scope
 
 SHIORI is local-first and stores one or more workspaces in a user-selected SQLite file. It does not implement sync, accounts, collaboration, plugins, tasks, or network services. The NOTCH-to-SHIORI identity change preserves the existing `notch.db` file and does not move user data. When both legacy and new default locations contain a database, the resolver stops and asks the user to select one with `--db PATH`.
+
+## Updating
+
+`shiori update` recognizes only the official installer-managed POSIX or Windows layouts and verifies that the running package and Python environment belong to the active managed version. It requires the legacy managed-install marker, the expected managed launcher, a valid active pointer, and a working launcher version check. It compares stable semantic versions, validates release metadata and the SHA256 manifest, then acquires the same per-user operating system lock as both installers. POSIX uses `flock`; Windows uses a one-byte file lock. The operating system releases either lock when its process exits, so no PID file or stale-lock guessing is needed. The updater stages a new isolated environment, then atomically replaces the POSIX symlink or Windows pointer file. The actual launcher must pass `--version` and `--help`; otherwise the updater restores the previous pointer and verifies the previous version. Old environments are retained. The checksum manifest comes from the same GitHub release as the archive and is not an independent signature.
+
+The update path intentionally does not import the database module. Its health checks use only `--version` and `--help`, so they do not initialize or migrate the user's database or modify configuration.
