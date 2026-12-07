@@ -31,29 +31,46 @@ jobs:
       - name: Build source and wheel distributions
         run: python -m build --no-isolation --sdist --wheel
 
-  powershell-editions:
-    name: Windows / ${{ matrix.shell }}
+  windows-powershell-51:
+    name: Windows / PowerShell 5.1
     runs-on: windows-2022
-    strategy:
-      fail-fast: false
-      matrix:
-        shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install development dependencies
-        shell: ${{ matrix.shell }}
+        shell: powershell
         run: python -m pip install --disable-pip-version-check -c requirements-dev.lock build setuptools -e ".[dev]"
       - name: Run tests
-        shell: ${{ matrix.shell }}
+        shell: powershell
         run: python -m pytest -q
       - name: Install and update SHIORI in a disposable Windows profile
-        shell: ${{ matrix.shell }}
+        shell: powershell
         run: .\tests\installer_windows_smoke.ps1
       - name: Build source and wheel distributions
-        shell: ${{ matrix.shell }}
+        shell: powershell
+        run: python -m build --no-isolation --sdist --wheel
+
+  windows-powershell-7:
+    name: Windows / PowerShell 7
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install development dependencies
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check -c requirements-dev.lock build setuptools -e ".[dev]"
+      - name: Run tests
+        shell: pwsh
+        run: python -m pytest -q
+      - name: Install and update SHIORI in a disposable Windows profile
+        shell: pwsh
+        run: .\tests\installer_windows_smoke.ps1
+      - name: Build source and wheel distributions
+        shell: pwsh
         run: python -m build --no-isolation --sdist --wheel
 
   linux-installer-smoke:
