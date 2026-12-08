@@ -6,7 +6,7 @@ A keyboard-first terminal workspace for capturing, organizing and retrieving per
 
 ## Requirements and platform targets
 
-- SHIORI 0.4.2 requires Python 3.11 or newer (`requires-python = ">=3.11"`) with SQLite FTS5 enabled.
+- SHIORI 0.4.3 requires Python 3.11 or newer (`requires-python = ">=3.11"`) with SQLite FTS5 enabled.
 - SQLite must have FTS5 enabled; the application checks it while initializing the database.
 - `install.sh` targets macOS, Linux and WSL. `install.ps1` targets Windows PowerShell 5.1 and 7. CI includes architecture-specific macOS checks, Windows PowerShell edition checks, and disposable Linux distribution installer jobs. WSL2 remains a manual host test.
 
