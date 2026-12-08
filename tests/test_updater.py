@@ -174,8 +174,8 @@ def test_network_failure_keeps_existing_installation_untouched(tmp_path, monkeyp
     monkeypatch.setattr(updater, "discover_install", lambda: install)
     def offline(*args, **kwargs):
         raise urllib.error.URLError("offline")
-    monkeypatch.setattr(updater, "_open_api", offline)
-    monkeypatch.setattr(updater, "_open_release_page", offline)
+    latest_release = updater.latest_release
+    monkeypatch.setattr(updater, "latest_release", lambda: latest_release(opener=offline, page_opener=offline))
     with pytest.raises(updater.UpdateError, match="GitHub API is unavailable"):
         updater.run_update()
     assert marker.read_text() == "existing pointer"
