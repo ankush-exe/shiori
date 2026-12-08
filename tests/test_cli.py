@@ -48,7 +48,7 @@ def test_cli_organization_filters_edit_and_bulk_export(db, tmp_path):
 def test_cli_version():
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "shiori 0.4.2" in result.output
+    assert "shiori 0.4.3" in result.output
 
 
 def test_update_command_options(monkeypatch):
