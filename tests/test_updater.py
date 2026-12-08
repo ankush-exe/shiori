@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import tarfile
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -38,10 +40,16 @@ class Response:
         return body
 
 
+class HeaderResponse(Response):
+    def __init__(self, body, headers):
+        super().__init__(body)
+        self.headers = headers
+
+
 class PageResponse(Response):
     status = 200
-    def __init__(self, url):
-        super().__init__(b"")
+    def __init__(self, url, body=b""):
+        super().__init__(body)
         self.url = url
     def geturl(self): return self.url
 
@@ -53,41 +61,133 @@ def test_semantic_versions_and_malformed_values():
 
 
 def test_release_metadata_validation_and_api_errors():
-    assert updater.latest_release(opener=lambda *a, **k: Response(json.dumps(release()).encode()))["version"] == "1.2.3"
+    assert updater.latest_release(opener=lambda *a, **k: Response(json.dumps([release()]).encode()))["version"] == "1.2.3"
     for payload in (release(draft=True), release(prerelease=True)):
-        with pytest.raises(updater.UpdateError):
-            updater.latest_release(opener=lambda *a, **k: Response(json.dumps(payload).encode()))
+        with pytest.raises(updater.UpdateError, match="no compatible"):
+            updater.latest_release(opener=lambda *a, **k: Response(json.dumps([payload]).encode()),
+                                   page_opener=_fallback_opener([]))
     malformed = release(assets=[])
-    with pytest.raises(updater.UpdateError, match="assets"):
-        updater.latest_release(opener=lambda *a, **k: Response(json.dumps(malformed).encode()))
+    with pytest.raises(updater.UpdateError, match="no compatible"):
+        updater.latest_release(opener=lambda *a, **k: Response(json.dumps([malformed]).encode()),
+                               page_opener=_fallback_opener([]))
     def limited(*a, **k):
         raise urllib.error.HTTPError("url", 403, "limited", {"X-RateLimit-Remaining": "0", "Retry-After": "60"}, None)
-    assert updater.latest_release(opener=limited, page_opener=lambda *a, **k: PageResponse(
-        "https://github.com/ankush-exe/shiori/releases/tag/v1.2.3"))["version"] == "1.2.3"
+    assert updater.latest_release(opener=limited, page_opener=_fallback_opener(["v1.2.3"]))["version"] == "1.2.3"
     body_limited = urllib.error.HTTPError("url", 403, "forbidden", {}, io.BytesIO(b"API rate limit exceeded"))
     assert updater.latest_release(opener=lambda *a, **k: (_ for _ in ()).throw(body_limited),
-                                 page_opener=lambda *a, **k: PageResponse(
-                                     "https://github.com/ankush-exe/shiori/releases/tag/v1.2.3"))["version"] == "1.2.3"
+                                 page_opener=_fallback_opener(["v1.2.3"]))["version"] == "1.2.3"
     def limited_429(*a, **k): raise urllib.error.HTTPError("url", 429, "limited", {}, None)
-    assert updater.latest_release(opener=limited_429, page_opener=lambda *a, **k: PageResponse(
-        "https://github.com/ankush-exe/shiori/releases/tag/1.2.3"))["tag"] == "1.2.3"
+    assert updater.latest_release(opener=limited_429, page_opener=_fallback_opener(["1.2.3"]))["tag"] == "1.2.3"
     def unrelated_403(*a, **k): raise urllib.error.HTTPError("url", 403, "forbidden", {}, None)
     with pytest.raises(updater.UpdateError, match="HTTP 403"):
         updater.latest_release(opener=unrelated_403)
     def network_failure(*a, **k): raise urllib.error.URLError("offline")
-    assert updater.latest_release(opener=network_failure, page_opener=lambda *a, **k: PageResponse(
-        "https://github.com/ankush-exe/shiori/releases/tag/v1.2.3"))["version"] == "1.2.3"
+    assert updater.latest_release(opener=network_failure, page_opener=_fallback_opener(["v1.2.3"]))["version"] == "1.2.3"
     with pytest.raises(updater.UpdateError, match="fallback failed"):
         updater.latest_release(opener=limited_429, page_opener=lambda *a, **k: (_ for _ in ()).throw(
             urllib.error.URLError("offline")))
     for url in ("https://github.com/other/repo/releases/tag/v1.2.3",
                 "https://github.com/ankush-exe/shiori/releases/v1.2.3",
-                "https://github.com/ankush-exe/shiori/releases/tag/v1.2.3-rc.1",
-                "https://github.com:99999/ankush-exe/shiori/releases/tag/v1.2.3"):
+                "https://github.com:99999/ankush-exe/shiori/releases"):
         with pytest.raises(updater.UpdateError):
             updater.latest_release(opener=limited_429, page_opener=lambda *a, u=url, **k: PageResponse(u))
-    with pytest.raises(updater.UpdateError):
-        updater.latest_release(opener=lambda *a, **k: Response(b"{"))
+    assert updater.latest_release(opener=lambda *a, **k: Response(b"{"),
+                                  page_opener=_fallback_opener(["v1.2.3"]))["version"] == "1.2.3"
+
+
+def _fallback_opener(tags, *, notch_tags=(), prerelease_tags=()):
+    listing = "".join(
+        f'<div><a href="/{updater.REPOSITORY}/releases/tag/{tag}">{tag}</a>'
+        f'{"<span>Pre-release</span>" if tag in prerelease_tags else ""}</div>' for tag in tags)
+    def open_page(request, **kwargs):
+        url = request.full_url
+        if url == updater.LATEST_RELEASE_PAGE:
+            return PageResponse(url, listing.encode())
+        match = re.search(r"/releases/expanded_assets/(.+)$", url)
+        if match:
+            tag = urllib.parse.unquote(match.group(1))
+            version = tag.removeprefix("v")
+            base = f"/{updater.REPOSITORY}/releases/download/{tag}/"
+            archive = f"notch-{version}.tar.gz" if tag in notch_tags else f"shiori-{version}.tar.gz"
+            body = (f'<a href="{base}{archive}">archive</a>'
+                    f'<a href="{base}SHA256SUMS">checksums</a>').encode()
+            return PageResponse(url, body)
+        raise AssertionError(f"unexpected fallback request: {url}")
+    return open_page
+
+
+def test_release_selection_skips_legacy_and_incompatible_releases():
+    versions = [release("0.2.0", assets=[
+        {"name": "notch-0.2.0.tar.gz", "browser_download_url": "https://example.invalid/notch"},
+        {"name": "SHA256SUMS", "browser_download_url": "https://example.invalid/sums"}]),
+        release("1.4.0"), release("1.9.0", assets=[{"name": "shiori-1.9.0.tar.gz"}]),
+        release("1.8.0", assets=[{"name": "shiori-1.8.0.tar.gz",
+                                  "browser_download_url": f"https://github.com/{updater.REPOSITORY}/releases/download/v1.8.0/shiori-1.8.0.tar.gz"}])]
+    selected = updater.latest_release(opener=lambda *a, **k: Response(json.dumps(versions).encode()))
+    assert selected["version"] == "1.4.0"
+
+
+def test_api_release_pages_are_combined_before_selecting_highest_version():
+    def open_api(request, **kwargs):
+        if "page=2" in request.full_url:
+            return HeaderResponse(json.dumps([release("2.0.0")]).encode(), {})
+        return HeaderResponse(json.dumps([release("1.9.0")]).encode(),
+                              {"Link": f'<{updater.RELEASES_API_URL}&page=2>; rel="next"'})
+    assert updater.latest_release(opener=open_api)["version"] == "2.0.0"
+
+
+@pytest.mark.parametrize("assets", [
+    [{"name": "SHA256SUMS", "browser_download_url": f"https://github.com/{updater.REPOSITORY}/releases/download/v1.9.0/SHA256SUMS"}],
+    [{"name": "shiori-1.9.0.tar.gz", "browser_download_url": f"https://github.com/{updater.REPOSITORY}/releases/download/v1.9.0/shiori-1.9.0.tar.gz"}],
+])
+def test_newer_release_missing_archive_or_checksum_is_skipped(assets):
+    payload = [release("1.8.0"), release("1.9.0", assets=assets)]
+    assert updater.latest_release(opener=lambda *a, **k: Response(json.dumps(payload).encode()))["version"] == "1.8.0"
+
+
+def test_release_selection_ignores_drafts_prereleases_and_malformed_tags():
+    payload = [release("2.0.0", draft=True), release("2.1.0", prerelease=True),
+               {**release(), "tag_name": "v2.2.0-rc.1"}, release("1.7.0")]
+    assert updater.latest_release(opener=lambda *a, **k: Response(json.dumps(payload).encode()))["version"] == "1.7.0"
+
+
+def test_rate_limit_fallback_skips_notch_and_selects_highest_shiori():
+    def limited(*args, **kwargs):
+        raise urllib.error.HTTPError("url", 429, "limited", {}, None)
+    fallback = _fallback_opener(["v0.2.0", "v1.3.0", "v1.9.0"], notch_tags=("v0.2.0",))
+    assert updater.latest_release(opener=limited, page_opener=fallback)["version"] == "1.9.0"
+
+
+def test_fallback_ignores_prerelease_and_errors_when_no_compatible_release():
+    def limited(*args, **kwargs):
+        raise urllib.error.HTTPError("url", 429, "limited", {}, None)
+    fallback = _fallback_opener(["v2.0.0", "v1.5.0"], notch_tags=("v2.0.0",), prerelease_tags=("v1.5.0",))
+    with pytest.raises(updater.UpdateError, match="no compatible stable SHIORI"):
+        updater.latest_release(opener=limited, page_opener=fallback)
+
+
+def test_network_failure_keeps_existing_installation_untouched(tmp_path, monkeypatch):
+    install = updater.Install("linux", tmp_path / "root", tmp_path / "launcher", tmp_path / "current",
+                              tmp_path / "venv-1.0.0", "1.0.0")
+    marker = tmp_path / "current"
+    marker.write_text("existing pointer")
+    monkeypatch.setattr(updater, "discover_install", lambda: install)
+    def offline(*args, **kwargs):
+        raise urllib.error.URLError("offline")
+    monkeypatch.setattr(updater, "_open_api", offline)
+    monkeypatch.setattr(updater, "_open_release_page", offline)
+    with pytest.raises(updater.UpdateError, match="GitHub API is unavailable"):
+        updater.run_update()
+    assert marker.read_text() == "existing pointer"
+
+
+def test_malformed_checksum_manifest_is_rejected(tmp_path):
+    archive = tmp_path / "archive.tar.gz"
+    sums = tmp_path / "SHA256SUMS"
+    archive.write_bytes(b"anything")
+    sums.write_text("not-a-checksum  shiori-1.2.3.tar.gz\n")
+    with pytest.raises(updater.UpdateError, match="exactly one checksum"):
+        updater.validate_archive(archive, sums, "1.2.3")
 
 
 def test_redirect_handler_rejects_tls_downgrade_and_credentials():
