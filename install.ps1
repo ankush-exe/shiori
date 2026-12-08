@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $Repository = 'ankush-exe/shiori'
-$ApiUrl = "https://api.github.com/repos/$Repository/releases/latest"
-$LatestReleasePage = "https://github.com/$Repository/releases/latest"
+$ApiUrl = "https://api.github.com/repos/$Repository/releases"
+$LatestReleasePage = "https://github.com/$Repository/releases"
 $InstallRoot = Join-Path $env:LOCALAPPDATA 'Programs\NOTCH'
 $UserBin = Join-Path $env:USERPROFILE '.local\bin'
 $NotchLauncherPath = Join-Path $UserBin 'notch.cmd'
@@ -110,99 +110,141 @@ connection.close()
         }
     }
 
-    Write-Host 'Checking the latest stable SHIORI release...'
+    Write-Host 'Checking the latest compatible stable SHIORI release...'
     New-Item -ItemType Directory -Path $TemporaryRoot -Force | Out-Null
     $DiscoveryPath = Join-Path $TemporaryRoot 'discover_release.py'
     $DiscoveryOutput = Join-Path $TemporaryRoot 'release.json'
     @'
-import json, re, sys, urllib.error, urllib.request
-from urllib.parse import unquote, urlsplit
+import json, re, sys, urllib.error, urllib.parse, urllib.request
+from urllib.parse import urlsplit
 
-repo, api, page, output = sys.argv[1:]
-timeout = 30
-class OfficialRedirect(urllib.request.HTTPRedirectHandler):
+arguments = sys.argv[1:]
+if len(arguments) == 2:
+    repo, output = arguments
+    api_root = f"https://api.github.com/repos/{repo}/releases"
+    page_root = f"https://github.com/{repo}/releases"
+elif len(arguments) == 4:
+    repo, api_root, page_root, output = arguments
+else:
+    raise SystemExit("invalid installer release-discovery arguments")
+class Redirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, host): self.host = host
     def redirect_request(self, request, fp, code, message, headers, new_url):
-        parsed = urlsplit(new_url)
-        if parsed.scheme != "https" or parsed.hostname != "github.com" or parsed.port not in (None, 443) or parsed.username or parsed.password:
-            raise RuntimeError("latest-release redirect left the official HTTPS GitHub host")
+        u = urlsplit(new_url)
+        if u.scheme != "https" or u.hostname != self.host or u.port not in (None, 443) or u.username or u.password:
+            raise ValueError("GitHub redirected outside its official HTTPS host")
         return super().redirect_request(request, fp, code, message, headers, new_url)
-class ApiRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, message, headers, new_url):
-        parsed = urlsplit(new_url)
-        if parsed.scheme != "https" or parsed.hostname != "api.github.com" or parsed.port not in (None, 443) or parsed.username or parsed.password:
-            raise RuntimeError("GitHub API redirected outside its official HTTPS host")
-        return super().redirect_request(request, fp, code, message, headers, new_url)
+
+def open_url(url, host, api=False):
+    headers = {"User-Agent": "SHIORI-Installer"}
+    if api: headers["Accept"] = "application/vnd.github+json"
+    return urllib.request.build_opener(Redirect(host)).open(urllib.request.Request(url, headers=headers), timeout=30)
 
 def stable(tag):
-    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag if isinstance(tag, str) else "")
-    if not match: raise ValueError("release tag is not a stable semantic version")
-    return ".".join(match.groups())
+    m = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag if isinstance(tag, str) else "")
+    return (".".join(m.groups()), tuple(map(int, m.groups()))) if m else None
 
-def validate(payload):
-    if not isinstance(payload, dict) or payload.get("draft") or payload.get("prerelease"):
-        raise ValueError("GitHub did not return a stable release")
-    tag = payload.get("tag_name", "")
-    version = stable(tag)
+def compatible(tag, assets):
+    parsed = stable(tag)
+    if not parsed or not isinstance(assets, list): return None
+    version, order = parsed
     archive = f"shiori-{version}.tar.gz"
-    assets = payload.get("assets")
-    if not isinstance(assets, list): raise ValueError("release assets are malformed")
-    found = {}
-    for item in assets:
-        if isinstance(item, dict) and item.get("name") in {archive, "SHA256SUMS"}:
-            name = item["name"]
-            if name in found: raise ValueError(f"release contains duplicate {name} assets")
-            found[name] = item.get("browser_download_url", "")
     base = f"https://github.com/{repo}/releases/download/{tag}/"
-    if found.get(archive) != base + archive or found.get("SHA256SUMS") != base + "SHA256SUMS":
-        raise ValueError("release is missing required assets or uses unexpected URLs")
-    return {"tag_name":tag, "draft":False, "prerelease":False, "assets":[
-        {"name":archive,"browser_download_url":base+archive},
-        {"name":"SHA256SUMS","browser_download_url":base+"SHA256SUMS"}]}
+    found = {}
+    for asset in assets:
+        if isinstance(asset, dict) and asset.get("name") in (archive, "SHA256SUMS"):
+            name = asset["name"]
+            if name in found: return None
+            found[name] = asset.get("browser_download_url")
+    if found.get(archive) != base + archive or found.get("SHA256SUMS") != base + "SHA256SUMS": return None
+    return {"order": order, "tag_name": tag, "draft": False, "prerelease": False,
+            "assets": [{"name": archive, "browser_download_url": base + archive},
+                       {"name": "SHA256SUMS", "browser_download_url": base + "SHA256SUMS"}]}
 
-reason = None
+def api_candidates():
+    records, url = [], api_root + ("&" if "?" in api_root else "?") + "per_page=100"
+    for _ in range(10):
+        u = urlsplit(url)
+        if u.scheme != "https" or u.hostname != "api.github.com" or u.port not in (None, 443) or u.path != f"/repos/{repo}/releases" or u.username or u.password:
+            raise ValueError("unexpected GitHub release pagination URL")
+        with open_url(url, "api.github.com", True) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024: raise ValueError("GitHub release metadata is unexpectedly large")
+            page = json.loads(raw.decode("utf-8"))
+            links = response.headers.get("Link", "")
+        if not isinstance(page, list): raise ValueError("GitHub returned malformed release metadata")
+        records.extend(page)
+        match = re.search(r'<([^>]+)>;\s*rel="next"', links)
+        url = match.group(1) if match else ""
+        if not url: break
+    if url: raise ValueError("GitHub release history exceeds safe pagination limit")
+    results = []
+    for item in records:
+        if isinstance(item, dict) and item.get("draft") is False and item.get("prerelease") is False:
+            candidate = compatible(item.get("tag_name"), item.get("assets"))
+            if candidate: results.append(candidate)
+    return results
+
+def html_candidates():
+    tags, prereleases = [], set()
+    for page in range(1, 21):
+        url = page_root if page == 1 else f"{page_root}?page={page}"
+        with open_url(url, "github.com") as response:
+            body, final, status = response.read(4 * 1024 * 1024 + 1), urlsplit(response.geturl()), response.getcode()
+        if status != 200 or len(body) > 4 * 1024 * 1024 or final.scheme != "https" or final.hostname != "github.com" or final.port not in (None, 443) or final.username or final.password or final.path != f"/{repo}/releases":
+            raise ValueError("official GitHub releases page returned an unexpected response")
+        html = body.decode("utf-8", "strict")
+        matches = list(re.finditer(rf'/{re.escape(repo)}/releases/tag/([^"?#/]+)', html))
+        for match in matches:
+            tag = urllib.parse.unquote(match.group(1)); tags.append(tag)
+            if re.search(r"\bpre-release\b|prerelease", html[max(0,match.start()-1600):match.start()+1600], re.I): prereleases.add(tag)
+        if not matches or not re.search(rf'href=["\'][^"\']*{re.escape(repo)}/releases\?page={page+1}(?:&|["\'])', html): break
+    results = []
+    for tag in dict.fromkeys(tags):
+        if tag in prereleases or not stable(tag): continue
+        url = f"https://github.com/{repo}/releases/expanded_assets/{urllib.parse.quote(tag,safe='')}"
+        try:
+            with open_url(url, "github.com") as response:
+                body, final, status = response.read(2 * 1024 * 1024 + 1), urlsplit(response.geturl()), response.getcode()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+            continue
+        expected = f"/{repo}/releases/expanded_assets/{urllib.parse.quote(tag,safe='')}"
+        if status != 200 or len(body)>2*1024*1024 or final.scheme!="https" or final.hostname!="github.com" or final.port not in (None,443) or final.username or final.password or final.path!=expected or final.query or final.fragment: continue
+        assets = []
+        try:
+            assets_html = body.decode("utf-8", "strict")
+        except UnicodeError:
+            continue
+        for link in re.findall(r'href=["\']([^"\']*/releases/download/[^"\']+)["\']', assets_html):
+            asset_url=urllib.parse.urljoin("https://github.com",link); path=urlsplit(asset_url).path
+            prefix=f"/{repo}/releases/download/{tag}/"
+            if path.startswith(prefix):
+                name=urllib.parse.unquote(path[len(prefix):])
+                if "/" not in name: assets.append({"name":name,"browser_download_url":asset_url})
+        item=compatible(tag,assets)
+        if item: results.append(item)
+    return results
+
+reason=""
 try:
-    request = urllib.request.Request(api, headers={"Accept":"application/vnd.github+json", "User-Agent":"SHIORI-Installer"})
-    with urllib.request.build_opener(ApiRedirect).open(request, timeout=timeout) as response:
-        raw = response.read(2 * 1024 * 1024 + 1)
-    if len(raw) > 2 * 1024 * 1024: raise ValueError("GitHub release metadata is unexpectedly large")
-    payload = json.loads(raw.decode("utf-8"))
-    result = validate(payload)
-except urllib.error.HTTPError as error:
-    headers = error.headers or {}
-    body = error.read(65536).decode("utf-8", "replace").lower()
-    limited = error.code == 429 or (error.code == 403 and (
-        headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After") or
-        "rate limit" in body or "secondary rate" in body))
-    if error.code == 404: raise SystemExit("no stable GitHub release is currently published")
-    if limited:
-        guidance = headers.get("Retry-After") or headers.get("X-RateLimit-Reset")
-        reason = "GitHub API rate limit reached" + (f" (retry guidance: {guidance})" if guidance else "")
-    elif error.code >= 500: reason = f"GitHub API is unavailable (HTTP {error.code})"
-    else: raise SystemExit(f"GitHub release lookup failed (HTTP {error.code})")
-except (urllib.error.URLError, TimeoutError, OSError) as error:
-    reason = f"GitHub API is unavailable: {error}"
-except (UnicodeError, json.JSONDecodeError, ValueError) as error:
-    raise SystemExit(f"invalid GitHub release metadata: {error}")
-
-if reason is not None:
-    try:
-        with urllib.request.build_opener(OfficialRedirect).open(page, timeout=timeout) as response:
-            final = urlsplit(response.geturl())
-            status = response.getcode()
-        prefix = f"/{repo}/releases/tag/"
-        if status != 200 or final.scheme != "https" or final.hostname != "github.com" or final.port not in (None, 443) or final.username or final.password or final.query or final.fragment or not final.path.startswith(prefix):
-            raise ValueError("latest-release page resolved to an unexpected URL")
-        tag = unquote(final.path[len(prefix):])
-        version = stable(tag)
-        if not tag or "/" in tag: raise ValueError("latest-release page did not resolve to a release tag")
-        archive = f"shiori-{version}.tar.gz"
-        base = f"https://github.com/{repo}/releases/download/{tag}/"
-        result = {"tag_name":tag, "draft":False, "prerelease":False, "assets":[
-            {"name":archive,"browser_download_url":base+archive},
-            {"name":"SHA256SUMS","browser_download_url":base+"SHA256SUMS"}]}
-    except Exception as error:
-        raise SystemExit(f"{reason}; official latest-release fallback failed: {error}")
-with open(output, "w", encoding="utf-8") as stream: json.dump(result, stream)
+    candidates=api_candidates()
+    if not candidates: reason="release history has no compatible stable SHIORI release"
+except urllib.error.HTTPError as e:
+    h=e.headers or {}; body=e.read(65536).decode("utf-8","replace").lower()
+    limited=e.code==429 or (e.code==403 and (h.get("X-RateLimit-Remaining")=="0" or h.get("Retry-After") or "rate limit" in body or "secondary rate" in body))
+    if e.code==403 and not limited: raise SystemExit("GitHub returned HTTP 403 without a rate-limit indication")
+    if e.code<500 and e.code not in (403,404,429): raise SystemExit(f"GitHub release lookup failed (HTTP {e.code})")
+    retry=h.get("Retry-After") or h.get("X-RateLimit-Reset")
+    reason=("GitHub API rate limit reached"+(f" (retry guidance: {retry})" if retry else "")) if limited else f"GitHub API unavailable (HTTP {e.code})"
+except (urllib.error.URLError,TimeoutError,OSError) as e: reason=f"GitHub API unavailable: {e}"
+except (UnicodeError,json.JSONDecodeError,ValueError) as e: reason=f"GitHub returned invalid release metadata: {e}"
+if reason:
+    print(f"Checking HTML release fallback ({reason}).",file=sys.stderr)
+    try: candidates=html_candidates()
+    except (urllib.error.HTTPError,urllib.error.URLError,TimeoutError,OSError,UnicodeError,ValueError) as e: raise SystemExit(f"{reason}; official GitHub release fallback failed: {e}")
+selected=max(candidates,key=lambda item:item["order"]) if candidates else None
+if selected is None: raise SystemExit("no compatible stable SHIORI release with shiori-<version>.tar.gz and SHA256SUMS was found")
+with open(output,"w",encoding="utf-8") as stream: json.dump({key:value for key,value in selected.items() if key!="order"},stream)
 '@ | Set-Content -LiteralPath $DiscoveryPath -Encoding UTF8
     $discoveryMessages = & $Python $DiscoveryPath $Repository $ApiUrl $LatestReleasePage $DiscoveryOutput 2>&1
     if ($LASTEXITCODE -ne 0) {
@@ -215,7 +257,7 @@ with open(output, "w", encoding="utf-8") as stream: json.dump(result, stream)
     catch { Stop-Install 'GitHub returned invalid release discovery data.' }
 
     if ($release.draft -or $release.prerelease -or $release.tag_name -notmatch '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
-        Stop-Install 'GitHub latest release is not a stable semantic version.'
+        Stop-Install 'selected GitHub release is not a stable SHIORI version.'
     }
     $ReleaseTag = [string]$release.tag_name
     $ReleaseVersion = $ReleaseTag -replace '^v', ''

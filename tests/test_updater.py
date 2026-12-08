@@ -214,61 +214,139 @@ def test_installer_release_discovery_fallback_contracts():
     shell = (root / "install.sh").read_text(encoding="utf-8")
     powershell = (root / "install.ps1").read_text(encoding="utf-8")
     for source in (shell, powershell):
-        assert "releases/latest" in source
+        assert "per_page=100" in source
         assert "releases/tag/" in source
         assert "rate limit" in source.lower()
         assert "retry-after" in source.lower()
         assert "secondary rate" in source
         assert "https" in source.lower()
         assert "shiori-" in source and "SHA256SUMS" in source
-    assert "--max-redirs 0" in shell
-    assert "--proto-redir '=https'" in shell
-    assert "OfficialRedirect" in powershell
-    assert "ApiRedirect" in powershell
-    assert "Invoke-RestMethod" not in powershell
+        assert "releases/expanded_assets/" in source
+        assert "no compatible stable SHIORI release" in source
+    assert "/releases/latest" not in shell
+    assert "/releases/latest" not in powershell
+    assert _installer_discovery_sources()["POSIX"] == _installer_discovery_sources()["PowerShell"]
 
 
-def test_posix_installer_fallback_validates_final_url_and_builds_official_assets(tmp_path, monkeypatch):
-    shell = (Path(__file__).parents[1] / "install.sh").read_text(encoding="utf-8")
-    marker = 'if ! "$python_bin" - "$page_result" "$repository" "$release_json" <<\'PY\'\n'
-    code = shell.split(marker, 1)[1].split("\nPY\n", 1)[0]
-    output = tmp_path / "release.json"
-    monkeypatch.setattr(sys, "argv", ["discovery", "200\thttps://github.com/ankush-exe/shiori/releases/tag/v1.2.3", updater.REPOSITORY, str(output)])
-    exec(compile(code, "install.sh fallback validator", "exec"), {"__name__": "__main__"})
-    payload = json.loads(output.read_text())
-    assert payload["tag_name"] == "v1.2.3"
-    assert {asset["name"] for asset in payload["assets"]} == {"shiori-1.2.3.tar.gz", "SHA256SUMS"}
-    monkeypatch.setattr(sys, "argv", ["discovery", "200\thttps://evil.example/ankush-exe/shiori/releases/tag/v1.2.3", updater.REPOSITORY, str(output)])
-    with pytest.raises(SystemExit):
-        exec(compile(code, "install.sh fallback validator", "exec"), {"__name__": "__main__"})
+def _installer_discovery_sources():
+    root = Path(__file__).parents[1]
+    shell = (root / "install.sh").read_text(encoding="utf-8")
+    shell_marker = 'if ! "$python_bin" - "$repository" "$release_json" <<\'PY\'\n'
+    shell_start = shell.index(shell_marker) + len(shell_marker)
+    shell_code = shell[shell_start:shell.index("\nPY\nthen", shell_start)]
+    powershell = (root / "install.ps1").read_text(encoding="utf-8")
+    ps_start = powershell.index("@'\n", powershell.index("$DiscoveryPath =")) + 3
+    ps_code = powershell[ps_start:powershell.index("\n'@ | Set-Content -LiteralPath $DiscoveryPath -Encoding UTF8", ps_start)]
+    return {"POSIX": shell_code, "PowerShell": ps_code}
 
 
-def test_powershell_installer_python_discovery_fallback_uses_mocked_http(tmp_path, monkeypatch):
-    source = (Path(__file__).parents[1] / "install.ps1").read_text(encoding="utf-8")
-    start = source.index("$DiscoveryPath =")
-    code = source[source.index("@'\n", start) + 3:source.index("\n'@ | Set-Content", start)]
-    output = tmp_path / "release.json"
+class InstallerResponse(Response):
+    def __init__(self, url, body, headers=None):
+        super().__init__(body)
+        self.url = url
+        self.headers = headers or {}
+    def geturl(self): return self.url
+    def getcode(self): return 200
 
-    class FakePage:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def geturl(self): return "https://github.com/ankush-exe/shiori/releases/tag/v1.4.0"
-        def getcode(self): return 200
 
+def _installer_api_release(version, *, tag=None, archive=True, sums=True, draft=False, prerelease=False):
+    tag = tag or f"v{version}"
+    base = f"https://github.com/{updater.REPOSITORY}/releases/download/{tag}/"
+    assets = []
+    if archive:
+        assets.append({"name": f"shiori-{version}.tar.gz", "browser_download_url": base + f"shiori-{version}.tar.gz"})
+    if sums:
+        assets.append({"name": "SHA256SUMS", "browser_download_url": base + "SHA256SUMS"})
+    return {"tag_name": tag, "draft": draft, "prerelease": prerelease, "assets": assets}
+
+
+def _run_installer_discovery(code, platform, tmp_path, monkeypatch, *, api_records=None,
+                             rate_limited=False, html_releases=None, network_failure=False):
+    output = tmp_path / f"{platform}-release.json"
     class FakeOpener:
         def open(self, request, timeout):
-            url = request.full_url if hasattr(request, "full_url") else request
+            url = request.full_url
             if url.startswith("https://api.github.com/"):
-                raise urllib.error.HTTPError(url, 429, "limited", {}, None)
-            return FakePage()
-
+                if network_failure:
+                    raise urllib.error.URLError("offline")
+                if rate_limited:
+                    raise urllib.error.HTTPError(url, 429, "limited", {}, io.BytesIO(b"API rate limit exceeded"))
+                return InstallerResponse(url, json.dumps(api_records or []).encode())
+            if url.startswith(f"https://github.com/{updater.REPOSITORY}/releases"):
+                if network_failure:
+                    raise urllib.error.URLError("offline")
+                if "/expanded_assets/" in url:
+                    tag = urllib.parse.unquote(url.rsplit("/", 1)[-1])
+                    records = html_releases or []
+                    record = next((item for item in records if item["tag_name"] == tag), None)
+                    if record is None:
+                        raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+                    assets_html = "".join(
+                        f'<a href="{asset["browser_download_url"]}">{asset["name"]}</a>'
+                        for asset in record["assets"])
+                    return InstallerResponse(url, assets_html.encode())
+                records = html_releases or []
+                links = "".join(
+                    f'<div><a href="/{updater.REPOSITORY}/releases/tag/{item["tag_name"]}">{item["tag_name"]}</a>'
+                    f'{"<span>Pre-release</span>" if item.get("prerelease") else ""}</div>'
+                    for item in records)
+                return InstallerResponse(url, links.encode())
+            raise AssertionError(f"unexpected installer discovery request: {url}")
     monkeypatch.setattr(urllib.request, "build_opener", lambda *args: FakeOpener())
-    monkeypatch.setattr(sys, "argv", ["discover_release.py", updater.REPOSITORY, updater.API_URL,
-                                        updater.LATEST_RELEASE_PAGE, str(output)])
-    exec(compile(code, "install.ps1 embedded release discovery", "exec"), {"__name__": "__main__"})
-    payload = json.loads(output.read_text())
-    assert payload["tag_name"] == "v1.4.0"
-    assert payload["assets"][0]["browser_download_url"].startswith("https://github.com/ankush-exe/shiori/releases/download/v1.4.0/")
+    argv = ["discover_release.py", updater.REPOSITORY]
+    if platform == "PowerShell":
+        argv.extend([f"https://api.github.com/repos/{updater.REPOSITORY}/releases",
+                     f"https://github.com/{updater.REPOSITORY}/releases"])
+    argv.append(str(output))
+    monkeypatch.setattr(sys, "argv", argv)
+    exec(compile(code, f"{platform} installer release discovery", "exec"), {"__name__": "__main__"})
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("platform,code", list(_installer_discovery_sources().items()))
+def test_installers_select_shiori_from_legacy_notch_release_history(platform, code, tmp_path, monkeypatch):
+    notch = {"tag_name": "v0.2.0", "draft": False, "prerelease": False,
+             "assets": [{"name": "notch-0.2.0.tar.gz", "browser_download_url": "https://example.invalid/notch"}]}
+    records = [notch, _installer_api_release("0.6.0", archive=False, sums=True),
+               _installer_api_release("0.5.0", archive=True, sums=False),
+               _installer_api_release("0.4.1"), _installer_api_release("0.4.0"),
+               _installer_api_release("0.9.0", draft=True), _installer_api_release("0.8.0", prerelease=True),
+               _installer_api_release("0.7.0", tag="v0.7.0-rc.1")]
+    selected = _run_installer_discovery(code, platform, tmp_path, monkeypatch, api_records=records)
+    assert selected["tag_name"] == "v0.4.1"
+    assert {asset["name"] for asset in selected["assets"]} == {"shiori-0.4.1.tar.gz", "SHA256SUMS"}
+
+
+@pytest.mark.parametrize("platform,code", list(_installer_discovery_sources().items()))
+def test_installers_rate_limit_fallback_skips_notch_and_selects_shiori(platform, code, tmp_path, monkeypatch):
+    notch = {"tag_name": "v0.2.0", "draft": False, "prerelease": False,
+             "assets": [{"name": "notch-0.2.0.tar.gz", "browser_download_url": "https://github.com/ankush-exe/shiori/releases/download/v0.2.0/notch-0.2.0.tar.gz"}]}
+    releases = [notch, _installer_api_release("0.5.0", archive=True, sums=False),
+                _installer_api_release("0.4.1"), _installer_api_release("0.4.0")]
+    selected = _run_installer_discovery(code, platform, tmp_path, monkeypatch, rate_limited=True,
+                                        html_releases=releases)
+    assert selected["tag_name"] == "v0.4.1"
+
+
+@pytest.mark.parametrize("platform,code", list(_installer_discovery_sources().items()))
+def test_installers_fail_safely_without_compatible_release(platform, code, tmp_path, monkeypatch):
+    output = tmp_path / f"{platform}-release.json"
+    output.write_text("preserve-me", encoding="utf-8")
+    notch = {"tag_name": "v0.2.0", "draft": False, "prerelease": False,
+             "assets": [{"name": "notch-0.2.0.tar.gz", "browser_download_url": "https://example.invalid/notch"}]}
+    with pytest.raises(SystemExit, match="no compatible stable SHIORI"):
+        _run_installer_discovery(code, platform, tmp_path, monkeypatch,
+                                 api_records=[notch], rate_limited=True, html_releases=[notch])
+    assert output.read_text(encoding="utf-8") == "preserve-me"
+
+
+@pytest.mark.parametrize("platform,code", list(_installer_discovery_sources().items()))
+def test_installers_do_not_replace_state_when_both_discovery_paths_fail(platform, code, tmp_path, monkeypatch):
+    output = tmp_path / f"{platform}-release.json"
+    output.write_text("existing release state", encoding="utf-8")
+    with pytest.raises(SystemExit, match="release fallback failed"):
+        _run_installer_discovery(code, platform, tmp_path, monkeypatch, network_failure=True)
+    assert output.read_text(encoding="utf-8") == "existing release state"
 
 
 def managed_posix(tmp_path: Path, version="0.9.0"):
