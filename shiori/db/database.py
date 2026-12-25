@@ -101,12 +101,13 @@ class Database:
         try:
             conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
             applied = {row[0] for row in conn.execute("SELECT version FROM schema_migrations")}
-            if any(version > 2 for version in applied):
+            if any(version > 3 for version in applied):
                 raise RuntimeError("This database was created by a newer SHIORI version. Update SHIORI before using it.")
-            for version in (1, 2):
+            for version in (1, 2, 3):
                 if version in applied:
                     continue
-                migration = files("shiori.db.migrations").joinpath(f"{version:03d}_" + ("initial.sql" if version == 1 else "hierarchy.sql")).read_text(encoding="utf-8")
+                migration_name = {1: "initial.sql", 2: "hierarchy.sql", 3: "safe_delete.sql"}[version]
+                migration = files("shiori.db.migrations").joinpath(f"{version:03d}_{migration_name}").read_text(encoding="utf-8")
                 try:
                     conn.executescript("BEGIN IMMEDIATE;\n" + migration + f"\nINSERT INTO schema_migrations(version, applied_at) VALUES ({version}, '{utc_now()}');\nCOMMIT;")
                 except sqlite3.Error as exc:

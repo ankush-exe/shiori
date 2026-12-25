@@ -2,11 +2,11 @@
 
 **Your thoughts. Never lost.**
 
-A keyboard-first terminal workspace for capturing, organizing and retrieving personal notes. SHIORI keeps Markdown notes, workspaces, folders, tags, collections and pins in a local SQLite database. The two-pane Textual interface and CLI use the same core services.
+A keyboard-first terminal notebook for capturing, organizing and retrieving personal notes. Notes can contain notes at any practical depth; existing folders remain available for compatibility. SHIORI keeps Markdown, tags, collections and pins in a local SQLite database. The two-pane Textual interface and CLI use the same core services.
 
 ## Requirements and platform targets
 
-- SHIORI 0.4.3 requires Python 3.11 or newer (`requires-python = ">=3.11"`) with SQLite FTS5 enabled.
+- SHIORI 0.5.0 requires Python 3.11 or newer (`requires-python = ">=3.11"`) with SQLite FTS5 enabled.
 - SQLite must have FTS5 enabled; the application checks it while initializing the database.
 - `install.sh` targets macOS, Linux and WSL. `install.ps1` targets Windows PowerShell 5.1 and 7. CI includes architecture-specific macOS checks, Windows PowerShell edition checks, and disposable Linux distribution installer jobs. WSL2 remains a manual host test.
 
@@ -84,8 +84,8 @@ If PowerShell blocks activation, run `Set-ExecutionPolicy -Scope Process -Execut
 ```sh
 shiori add "Learn Docker networking"
 shiori add --title "React hooks" --content "Study useEffect and useMemo"
-shiori folder "Programming"
-shiori add "Python" --parent FOLDER_ID
+shiori add "Programming"
+shiori add "Python" --parent NOTE_ID
 shiori list
 shiori search "docker networking tag:work"
 shiori open NOTE_ID
@@ -104,29 +104,38 @@ Pass `--db PATH` to select a database explicitly, for example `shiori list --db 
 
 ## TUI keys
 
-The TUI keeps a two-pane workspace explorer and Markdown editor. Mouse input is disabled.
+The TUI keeps a two-pane note explorer and Markdown editor. Mouse input is disabled. Notes form the primary hierarchy; legacy folders remain visible and their data is preserved.
 
 - `j` / `k` or arrows: move through visible tree items; `gg` / `G`: first / last item
 - `h`: collapse an expanded item or move to its parent; `l`: expand or move into a child
-- `Enter`: open a note or expand/collapse a folder
-- `n`: create a note inline; `f`: create a folder inline; `r`: rename inline. Enter confirms and Esc cancels.
-- `d`: start deleting the selected item and descendants; `y` or Enter confirms, Esc cancels
+- `Enter`: open the selected note or expand/collapse a node
+- `n`: create a root-level note, regardless of the current selection
+- `s`: create a subnote under the selected/open note; the new note opens in the editor
+- `Esc`: return from a subnote to its immediate parent; at a root note, return focus to the explorer
+- `r`: rename inline. Enter confirms and Esc cancels.
+- `d`: request deletion; items with children must be emptied first, so child notes are never silently deleted
 - `/`: search all notes; Enter shows results and Esc clears search
 - `Tab`: switch between explorer and editor; `Shift+Tab` in the editor focuses the title
 - `Ctrl+S`: save editor changes; `q`: quit
 
 Editor changes are saved automatically after a short pause in typing. Switching notes, leaving the editor, and quitting also flush pending changes. `Ctrl+S` remains available to save immediately. If SQLite reports a save error, the draft remains in the editor and the status line offers a retry; it is not discarded silently. `Cmd+A`/`Ctrl+A` selects all text when the Markdown editor is focused. SHIORI leaves terminal mouse reporting disabled, so trackpad selection and right-click behavior remain controlled by the terminal emulator; these interactions vary between terminals.
 
-Explorer shortcuts stay inactive while typing in the title or Markdown content.
+Explorer shortcuts stay inactive while typing in the title or Markdown content. A breadcrumb above the editor shows the current note path. Parent notes show an expansion marker and children are indented; expanded state and selection are retained while navigating.
 
-## Calligraphy intro
+## Themes and terminal transparency
 
-Interactive terminal launches briefly draw the ten strokes of `栞` as Braille-dot paths, then reveal SHIORI and open the workspace. Press `Space` to skip. `shiori --no-animation` skips it for one launch; for the editor use `shiori --no-animation edit NOTE_ID`. To disable it persistently, set this in the user configuration file:
+Shiori Classic is the default theme for new installations. Kanagawa Wave, Dracula, Nord, Catppuccin Mocha, Tokyo Night, and Gruvbox Dark are also available from the welcome screen. SHIORI keeps an explicitly selected theme in the UI config, so existing choices remain active across launches. Kanagawa offers Auto, Transparent, and Solid background modes; Auto uses terminal-default surfaces only for detected compatible terminals and otherwise uses its solid palette. SHIORI does not emulate alpha transparency with a dark color or change terminal opacity or blur.
+
+## Welcome screen and typography
+
+Interactive terminal launches show the `栞` logo with a brief one-time reveal. The Editor section can toggle editor soft wrapping and line numbers. SHIORI uses the font selected by your terminal emulator and cannot change Ghostty's font family. If `栞` appears as a missing-glyph box, choose a terminal font with Japanese glyph coverage. `shiori --no-animation` skips the logo reveal for one launch; for the editor use `shiori --no-animation edit NOTE_ID`. To disable it persistently, set this in the user configuration file:
 
 ```toml
 [ui]
 animation = false
 ```
+
+The theme can also be set there with `theme = "Kanagawa Wave"` or `theme = "Shiori Classic"` under `[ui]`. Editor wrapping and line numbers are stored as `editor_soft_wrap = true`/`false` and `editor_line_numbers = true`/`false`.
 
 The file is `~/Library/Application Support/shiori/config.toml` on macOS, `%APPDATA%\shiori\config.toml` on Windows, and `$XDG_CONFIG_HOME/shiori/config.toml` (default `~/.config/shiori/config.toml`) on Linux and WSL. `SHIORI_NO_ANIMATION=1` also disables it for a process. Non-TTY, `TERM=dumb`, non-UTF-8, and headless launches skip the animation. It adds no wait to commands such as `--help`, `--version`, `add`, or `search`. The terminal's configured font supplies Japanese glyph fallback for the workspace title.
 
@@ -140,7 +149,7 @@ SHIORI stores notes in a local SQLite database outside the source tree. Default 
 | Windows | `%APPDATA%\SHIORI\` |
 | Linux / WSL | `$XDG_DATA_HOME/shiori/` or `~/.local/share/shiori/` |
 
-SHIORI preserves compatibility with existing databases and continues using previously supported database locations when applicable. Existing databases are not moved, overwritten, or deleted automatically. If more than one supported default database is found, SHIORI stops and requires you to select one explicitly with `--db PATH`. Schema migrations are transactional.
+SHIORI preserves compatibility with existing databases and continues using previously supported database locations when applicable. Existing databases are not moved, overwritten, or deleted automatically. If more than one supported default database is found, SHIORI stops and requires you to select one explicitly with `--db PATH`. Schema migrations are transactional. Migration 003 adds safe-delete guards in place; it preserves note IDs, folders, metadata and existing relationships.
 
 ## Uninstall
 

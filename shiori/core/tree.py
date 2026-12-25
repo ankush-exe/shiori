@@ -165,12 +165,14 @@ def reorder_node(node_id: str, direction: int, *, db: Database | None = None) ->
 
 
 def delete_node(node_id: str, *, db: Database | None = None) -> None:
-    """Delete a node and its subtree; database cascades remove note payloads."""
+    """Delete a leaf node. Parents must be emptied explicitly to protect children."""
     db = db or get_database()
     with db.transaction() as conn:
-        cursor = conn.execute("DELETE FROM tree_nodes WHERE id=?", (node_id,))
-        if not cursor.rowcount:
+        if not conn.execute("SELECT 1 FROM tree_nodes WHERE id=?", (node_id,)).fetchone():
             raise ValueError(f"No node found with ID '{node_id}'.")
+        if conn.execute("SELECT 1 FROM tree_nodes WHERE parent_id=? LIMIT 1", (node_id,)).fetchone():
+            raise ValueError("This item has child items. Move or delete its children first.")
+        cursor = conn.execute("DELETE FROM tree_nodes WHERE id=?", (node_id,))
         conn.execute("DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM note_tags WHERE tag_id=tags.id)")
 
 

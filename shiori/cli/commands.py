@@ -13,7 +13,7 @@ from shiori.core.export import export_all, export_note
 from shiori.core.notes import create_note, delete_note, edit_note, get_note, list_notes, set_pinned
 from shiori.core.organization import add_tag, list_collections, list_tags, remove_tag, set_collection
 from shiori.core.search import search_notes
-from shiori.core.tree import create_folder, descendants
+from shiori.core.tree import descendants
 from shiori.db.database import get_database
 from shiori.updater import UpdateError, run_update
 
@@ -29,6 +29,7 @@ def _open_tui(*, database_path: Path | None, ctx: typer.Context, initial_note_id
         initial_note_id=initial_note_id,
         start_editing=start_editing,
         no_animation=bool((ctx.obj or {}).get("no_animation")),
+        show_welcome=initial_note_id is None,
     ).run()
 
 
@@ -105,16 +106,6 @@ def list_command(ctx: typer.Context, pinned: bool = typer.Option(False, "--pinne
             typer.echo("No notes found.")
         for note in notes:
             typer.echo(_render(note))
-    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
-        _fail(exc)
-
-
-@app.command()
-def folder(ctx: typer.Context, title: str, parent: str | None = typer.Option(None, "--parent", help="Parent folder ID."), db: Path | None = typer.Option(None, "--db")) -> None:
-    """Create a folder in the workspace."""
-    try:
-        node = create_folder(title, parent_id=parent, db=_db_path(db, ctx))
-        typer.echo(f"Created folder {node.id}  {node.title}")
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         _fail(exc)
 

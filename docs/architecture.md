@@ -24,17 +24,19 @@ Both the explorer and note editor use one-cell scrollbars with a muted hidden st
 - `notes_fts`: retained FTS5 title/content index, synchronized by triggers. Search can combine text with `tag:` and `collection:` filters; results include the full tree path.
 - `schema_migrations`: applied versions and timestamps.
 
-Folders can contain folders and notes. Notes can contain child notes. Moving nodes is constrained to the current workspace, and deleting a folder or note removes its descendants and note payloads in the same transaction. Node order is stored as a sibling `sort_order`.
+Folders can contain folders and notes. Notes can contain child notes, with no application-imposed nesting limit. Moving nodes is constrained to the current workspace. Deletion is restricted to leaf nodes: the application and database guards refuse to delete a node with children, preventing accidental subtree deletion. Node order is stored as a sibling `sort_order`.
 
 ## Migration and data safety
 
-Migration 001 creates the V1 schema. Migration 002 transactionally creates the default workspace and tree table, then inserts one root note node for every existing note. It leaves note IDs, Markdown, timestamps, tags, collections, pin state, and FTS data in place. A migration error rolls back that migration; the application does not drop or replace a database. Databases with a newer schema are refused.
+Migration 001 creates the V1 schema. Migration 002 transactionally creates the default workspace and tree table, then inserts one root note node for every existing note; the tree supports note parents and deep nesting. Migration 003 transactionally adds safe-delete guards. It leaves note IDs, Markdown, timestamps, tags, collections, pin state, FTS data, folders, metadata, and existing parent relationships in place. A migration error rolls back that migration; the application does not drop or replace a database. Databases with a newer schema are refused.
 
 Foreign keys are enabled on each connection. Core mutations use SQLite transactions. The recursive path and descendant queries use CTEs, and the FTS query treats user terms as literal words rather than FTS operators.
 
 ## V1 functionality retained
 
-Quick capture, note editing and viewing, tags, collections, pinning, literal FTS search, Markdown/text exports, and direct CLI commands remain. The TUI focuses on tree navigation, inline note and folder operations, editor changes, and on-demand hierarchy-wide search. Search supports `tag:NAME` and `collection:NAME` filters. Export behavior continues to refuse overwriting existing files.
+Quick capture, note editing and viewing, tags, collections, pinning, literal FTS search, Markdown/text exports, and direct CLI commands remain. The TUI focuses on note-first tree navigation, inline note operations, editor changes, breadcrumbs, and on-demand hierarchy-wide search. `n` creates a root note; `s` creates a subnote under the selected note; Escape opens its immediate parent or returns to the explorer at the root. Search supports `tag:NAME` and `collection:NAME` filters. Export behavior continues to refuse overwriting existing files.
+
+The TUI registers Shiori Classic, Kanagawa Wave, Dracula, Nord, Catppuccin Mocha, Tokyo Night, and Gruvbox Dark as Textual themes. Shiori Classic is the default unless a theme preference is saved. Kanagawa supports Auto, Transparent, and Solid backgrounds; Auto uses terminal-default surfaces only when a compatible terminal is detected and otherwise selects the Kanagawa solid background. Other themes retain their own opaque palettes. SHIORI does not control terminal opacity, blur, or font families. Editor soft-wrap and line-number preferences are stored in UI configuration.
 
 ## Current scope
 

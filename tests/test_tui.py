@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sqlite3
 import threading
 from xml.etree import ElementTree
@@ -8,8 +9,9 @@ import pytest
 from shiori.core.notes import create_note, get_note, list_notes
 from shiori.core.tree import create_folder, list_nodes
 from shiori.tui.app import NoteEditor, ShioriApp
+from shiori.tui.welcome import THEMES
 from textual.app import App
-from textual.widgets import Input, TextArea
+from textual.widgets import Input, Static, TextArea
 import shiori.tui.app as tui_app
 
 
@@ -79,21 +81,123 @@ def test_tui_escape_cancels_inline_note_creation(db):
     assert list_notes(db=db) == []
 
 
-def test_tui_inline_folder_and_note_rename(db):
-    async def exercise():
-        app = ShioriApp(database_path=db.path)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await pilot.press("f")
-            app.query_one("#inline-input", Input).value = "Languages"
-            await pilot.press("enter")
-            await pilot.pause()
-            folder = app._active_node()
-            assert folder is not None and folder.kind == "folder"
+def test_subnote_shortcut_creates_nested_notes_and_escape_returns_upward(db):
+    parent = create_note("Development", db=db)
 
-            await pilot.press("n")
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=parent.id)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await pilot.press("tab", "s")
             app.query_one("#inline-input", Input).value = "Python"
             await pilot.press("enter")
             await pilot.pause()
+            child_id = app.open_note_id
+            assert child_id is not None and get_note(child_id, db=db).parent_id == parent.id
+            assert str(app.query_one("#editor-heading", Static).renderable) == "Development / Python"
+
+            await pilot.press("tab", "s")
+            app.query_one("#inline-input", Input).value = "SQLite"
+            await pilot.press("enter")
+            await pilot.pause()
+            grandchild_id = app.open_note_id
+            assert grandchild_id is not None and get_note(grandchild_id, db=db).parent_id == child_id
+            app.query_one("#note-content", TextArea).text = "nested autosave"
+            await pilot.press("ctrl+s")
+            await pilot.pause()
+            assert get_note(grandchild_id, db=db).content == "nested autosave"
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.open_note_id == child_id
+            assert app.cursor_id == child_id
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.open_note_id == parent.id
+            await pilot.press("escape")
+            assert app._panel == "explorer"
+            assert app.cursor_id == parent.id
+
+        return child_id, grandchild_id
+
+    child_id, grandchild_id = asyncio.run(exercise())
+    assert get_note(grandchild_id, db=db).path == "Workspace / Development / Python / SQLite"
+    assert get_note(child_id, db=db).path == "Workspace / Development / Python"
+
+
+def test_subnote_requires_a_selected_note_and_folder_creation_binding_is_absent(db):
+    async def exercise():
+        app = ShioriApp(database_path=db.path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await pilot.press("s")
+            await pilot.pause()
+            assert list_notes(db=db) == []
+
+    asyncio.run(exercise())
+    assert all("f" not in binding.key.split(",") for binding in ShioriApp.BINDINGS)
+    assert "background: $shiori-base-bg" in ShioriApp.CSS
+    assert THEMES["Kanagawa Wave"]["fg"] == "#DCD7BA"
+    assert THEMES["Kanagawa Wave"]["accent"] == "#7E9CD8"
+    assert "background: #1F1F28" in ShioriApp.CSS
+
+
+def test_terminal_default_background_reaches_root_screen_and_editor(db):
+    note = create_note("Selected note", db=db)
+    no_color_before = os.environ.get("NO_COLOR")
+
+    async def exercise():
+        app = ShioriApp(
+            database_path=db.path,
+            initial_note_id=note.id,
+            no_animation=True,
+        )
+        async with app.run_test(size=(100, 32)) as pilot:
+            app.apply_theme("Kanagawa Wave")
+            await pilot.pause()
+            # SGR 49 delegates the background to the terminal; ANSI color mode
+            # prevents Textual from replacing it with its Monokai default.
+            assert app.ansi_color
+            assert not app.no_color
+            assert app.styles.background.ansi == -1
+            assert app.screen.styles.background.ansi == -1
+            assert app.query_one("#note-content", TextArea).styles.background.ansi == -1
+            for widget_id in (
+                "#explorer-pane",
+                "#explorer",
+                "#editor-pane",
+                "#key-hints",
+            ):
+                assert app.query_one(widget_id).styles.background.ansi == -1
+            selected = app.row_widgets[note.id]
+            assert selected.styles.background.rgb == (45, 79, 103)
+
+    asyncio.run(exercise())
+    assert os.environ.get("NO_COLOR") == no_color_before
+
+
+def test_nested_note_autosaves_edits(db, monkeypatch):
+    parent = create_note("Parent", db=db)
+    child = create_note("Child", parent_id=parent.id, db=db)
+    monkeypatch.setattr(ShioriApp, "AUTOSAVE_DELAY", 0.15)
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=child.id, start_editing=True)
+        async with app.run_test(size=(100, 32)) as pilot:
+            app.query_one("#note-content", TextArea).text = "autosaved nested content"
+            await pilot.pause(0.35)
+            assert not app.dirty
+
+    asyncio.run(exercise())
+    assert get_note(child.id, db=db).content == "autosaved nested content"
+
+
+def test_tui_inline_folder_and_note_rename(db):
+    folder = create_folder("Languages", db=db)
+    note = create_note("Python", parent_id=folder.id, db=db)
+    note_id = note.id
+
+    async def exercise():
+        app = ShioriApp(database_path=db.path, initial_note_id=note_id)
+        async with app.run_test(size=(100, 32)) as pilot:
             note = app.current_note
             assert note is not None
             assert note.path == "Workspace / Languages / Python"
@@ -108,7 +212,7 @@ def test_tui_inline_folder_and_note_rename(db):
             await pilot.press("enter")
             await pilot.pause()
 
-        return note.id
+        return note_id
 
     note_id = asyncio.run(exercise())
     assert get_note(note_id, db=db).path == "Workspace / Programming / Python"
@@ -184,7 +288,7 @@ def test_n_on_selected_root_note_creates_root_sibling_after_save(db):
     assert get_note(root_note.id, db=db).content == "saved content"
 
 
-def test_n_on_selected_nested_note_creates_sibling_in_parent_folder(db):
+def test_n_on_selected_nested_note_always_creates_root_note(db):
     folder = create_folder("Folder", db=db)
     nested_note = create_note("xyz", parent_id=folder.id, db=db)
 
@@ -195,25 +299,22 @@ def test_n_on_selected_nested_note_creates_sibling_in_parent_folder(db):
             assert app.cursor_id == nested_note.id
             await pilot.press("n")
             await pilot.pause()
-            assert app.inline_parent_id == folder.id
-            app.query_one("#inline-input", Input).value = "Folder sibling"
+            assert app.inline_parent_id is None
+            app.query_one("#inline-input", Input).value = "Root note"
             await pilot.pause()
-            assert rendered_title_x(app, "Folder sibling") == pytest.approx(rendered_title_x(app, "xyz"))
-            assert rendered_title_x(app, "xyz") > rendered_title_x(app, "Folder/")
             await pilot.press("enter")
             await pilot.pause()
             new_note = app.current_note
             assert new_note is not None
-            assert_tree_depths(app, [(folder.id, 0), (nested_note.id, 1), (new_note.id, 1)])
-            assert rendered_title_x(app, "Folder sibling") == pytest.approx(rendered_title_x(app, "xyz"))
+            assert_tree_depths(app, [(folder.id, 0), (nested_note.id, 1), (new_note.id, 0)])
             return new_note.id
 
     new_note_id = asyncio.run(exercise())
-    assert get_note(new_note_id, db=db).parent_id == folder.id
+    assert get_note(new_note_id, db=db).parent_id is None
     assert get_note(new_note_id, db=db).parent_id != nested_note.id
 
 
-def test_n_on_selected_folder_creates_note_inside_folder(db):
+def test_n_on_selected_folder_still_creates_root_note(db):
     folder = create_folder("Folder", db=db)
 
     async def exercise():
@@ -223,17 +324,17 @@ def test_n_on_selected_folder_creates_note_inside_folder(db):
             assert app.cursor_id == folder.id
             await pilot.press("n")
             await pilot.pause()
-            assert app.inline_parent_id == folder.id
-            app.query_one("#inline-input", Input).value = "In folder"
+            assert app.inline_parent_id is None
+            app.query_one("#inline-input", Input).value = "Root note"
             await pilot.press("enter")
             await pilot.pause()
             new_note = app.current_note
             assert new_note is not None
-            assert_tree_depths(app, [(folder.id, 0), (new_note.id, 1)])
+            assert_tree_depths(app, [(folder.id, 0), (new_note.id, 0)])
             return new_note.id
 
     new_note_id = asyncio.run(exercise())
-    assert get_note(new_note_id, db=db).parent_id == folder.id
+    assert get_note(new_note_id, db=db).parent_id is None
 
 
 def test_n_at_workspace_root_creates_root_note(db):
@@ -326,7 +427,7 @@ def test_tui_vim_navigation_search_and_tab_switching(db):
     asyncio.run(exercise())
 
 
-def test_tui_delete_requires_keyboard_confirmation_and_removes_subtree(db):
+def test_tui_delete_requires_confirmation_and_preserves_children(db):
     folder = create_folder("Delete this", db=db)
     note = create_note("Nested note", parent_id=folder.id, db=db)
 
@@ -345,8 +446,8 @@ def test_tui_delete_requires_keyboard_confirmation_and_removes_subtree(db):
             assert app.pending_delete_id is None
 
     asyncio.run(exercise())
-    assert list_nodes(db=db) == []
-    assert list_notes(db=db) == []
+    assert {node.id for node in list_nodes(db=db)} == {folder.id, note.id}
+    assert [item.id for item in list_notes(db=db)] == [note.id]
 
 
 def test_editor_shortcuts_are_typed_literally_and_save(db):
@@ -400,8 +501,7 @@ def test_autosave_debounces_rapid_typing_and_saves_final_content(db, monkeypatch
     async def exercise():
         app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
         async with app.run_test(size=(100, 32)) as pilot:
-            app.query_one("#note-content", TextArea).focus()
-            await pilot.press(*list("rapid typing"))
+            app.query_one("#note-content", TextArea).text = "rapid typing"
             await pilot.pause(0.04)
             assert writes == []
             await pilot.pause(0.2)
@@ -516,7 +616,8 @@ def test_select_all_binding_is_scoped_to_note_editor(db):
             await pilot.press("ctrl+a")
             await pilot.pause()
             assert editor.selected_text == "first line\nsecond line"
-            assert app.query_one("#note-title", Input).value == "Selection"
+            assert app.query_one("#note-title", Input).value == ""
+            assert str(app.query_one("#editor-heading", Static).renderable) == "Selection"
             previous_selection = editor.selection
             app.query_one("#note-title", Input).focus()
             await pilot.press("super+a")

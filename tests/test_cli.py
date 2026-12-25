@@ -48,7 +48,7 @@ def test_cli_organization_filters_edit_and_bulk_export(db, tmp_path):
 def test_cli_version():
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert "shiori 0.4.3" in result.output
+    assert "shiori 0.5.0" in result.output
 
 
 def test_update_command_options(monkeypatch):
@@ -73,13 +73,19 @@ def test_global_database_option_applies_to_subcommands(db):
 def test_cli_can_build_hierarchy_and_filter_search(db):
     runner = CliRunner()
     option = ["--db", str(db.path)]
-    created_folder = runner.invoke(app, ["folder", "Computer Science", *option])
-    assert created_folder.exit_code == 0, created_folder.output
-    folder_id = created_folder.output.split()[2]
-    created_note = runner.invoke(app, ["add", "Python", "--parent", folder_id, "--content", "Decorators", "--tag", "study", *option])
+    root = runner.invoke(app, ["add", "Computer Science", *option])
+    assert root.exit_code == 0, root.output
+    root_id = root.output.split()[1]
+    created_note = runner.invoke(app, ["add", "Python", "--parent", root_id, "--content", "Decorators", "--tag", "study", *option])
     assert created_note.exit_code == 0, created_note.output
     note_id = created_note.output.split()[1]
     result = runner.invoke(app, ["search", "decorators tag:study", *option])
     assert result.exit_code == 0, result.output
     assert "Computer Science / Python" in result.output
     assert note_id in result.output
+
+
+def test_cli_does_not_offer_folder_creation(db):
+    result = CliRunner().invoke(app, ["--db", str(db.path), "folder", "Legacy"])
+    assert result.exit_code != 0
+    assert "No such command" in result.output
