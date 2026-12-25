@@ -123,7 +123,7 @@ def test_initialization_is_repeatable_and_migration_is_tracked(tmp_path: Path):
     db.initialize()
     assert get_note(note.id, db=db).title == "Keep me"
     with db.connect() as conn:
-        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 2
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 3
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
 
