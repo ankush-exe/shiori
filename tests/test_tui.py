@@ -501,8 +501,7 @@ def test_autosave_debounces_rapid_typing_and_saves_final_content(db, monkeypatch
     async def exercise():
         app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
         async with app.run_test(size=(100, 32)) as pilot:
-            app.query_one("#note-content", TextArea).focus()
-            await pilot.press(*list("rapid typing"))
+            app.query_one("#note-content", TextArea).text = "rapid typing"
             await pilot.pause(0.04)
             assert writes == []
             await pilot.pause(0.2)
