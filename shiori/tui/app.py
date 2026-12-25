@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -13,18 +14,28 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import DescendantFocus
 from textual.css.query import NoMatches
+from textual.theme import Theme
 from textual.widgets import Input, Static, TextArea
+from shiori.tui.welcome import (
+    THEMES,
+    WelcomeScreen,
+    editor_line_numbers,
+    editor_soft_wrap,
+    selected_theme,
+    kanagawa_background_mode,
+)
+from shiori.tui.terminal import TerminalDetector, resolve_background_mode
 
 from shiori.tui.intro import CalligraphyIntro, STROKES
 from shiori.tui.preferences import animation_enabled, terminal_supports_animation
 from shiori.core.notes import create_note, edit_note, get_note
 from shiori.core.search import search_notes
 from shiori.core.tree import (
-    create_folder,
     delete_node,
     descendants,
     get_node,
     list_nodes,
+    node_path,
     rename_node,
 )
 from shiori.db.database import Database, get_database
@@ -76,10 +87,15 @@ class ShioriApp(App[None]):
     ENABLE_COMMAND_PALETTE = False
     AUTOSAVE_DELAY = 0.8
     CSS = """
+    App {
+        background: $shiori-base-bg;
+        color: $shiori-fg;
+    }
+
     Screen {
         layers: base intro;
-        background: #111318;
-        color: #e4e6eb;
+        background: $shiori-base-bg;
+        color: $shiori-fg;
         overflow: hidden;
     }
 
@@ -90,19 +106,59 @@ class ShioriApp(App[None]):
         height: 100%;
         content-align: center middle;
         text-align: center;
-        color: #eee8df;
-        background: #111318;
+        color: $shiori-intro-fg;
+        background: $shiori-base-bg;
     }
 
     #panes {
         height: 1fr;
+        background: $shiori-base-bg;
     }
+
+    #welcome-layout {
+        width: 100%; height: 100%; content-align: center middle;
+        align-horizontal: center; background: $shiori-base-bg;
+    }
+    #welcome-logo { height: 5; width: 100%; content-align: center middle; text-align: center; color: $shiori-fg; text-style: bold; }
+    #welcome-name { height: 1; width: 100%; text-align: center; color: $shiori-accent; text-style: bold; }
+    #welcome-tagline { height: 1; width: 100%; text-align: center; color: $shiori-muted; }
+    #welcome-spacer { height: 2; }
+    #welcome-menu { height: 6; width: 32; content-align: center middle; color: $shiori-fg; }
+    #welcome-support { height: 2; width: 100%; text-align: center; color: $shiori-muted; }
+    #welcome-author { dock: bottom; width: 100%; height: 1; text-align: right; color: $shiori-muted; padding-right: 2; }
+    #info-content { width: 100%; height: 100%; content-align: center middle; text-align: center; color: $shiori-fg; padding: 1 2; }
 
     #key-hints {
         height: 1;
         padding: 0 1;
-        color: #858b98;
-        background: #191c22;
+        color: $shiori-muted;
+        background: $shiori-status-bg;
+    }
+
+    Notification {
+        color: $shiori-fg;
+        background: $shiori-status-bg;
+        border: round $shiori-border;
+    }
+
+    /* Keep future dialogs on Ghostty's terminal background too. */
+    ModalScreen {
+        background: $shiori-overlay-bg;
+    }
+
+    Notification.-success {
+        color: $shiori-success;
+        border: round $shiori-success;
+    }
+
+    Notification.-warning {
+        color: $shiori-warning;
+        border: round $shiori-warning;
+    }
+
+    Notification.-error {
+        color: $shiori-error;
+        border: round $shiori-error;
     }
 
     #explorer-pane {
@@ -111,26 +167,28 @@ class ShioriApp(App[None]):
         max-width: 36;
         height: 1fr;
         padding: 1 1 0 1;
-        border-right: solid #30343d;
+        border-right: solid $shiori-border;
+        background: $shiori-base-bg;
     }
 
     #editor-pane {
         width: 1fr;
         height: 1fr;
         padding: 1 2;
+        background: $shiori-base-bg;
     }
 
     #explorer-heading,
     #editor-heading {
         height: 1;
-        color: #858b98;
+        color: $shiori-muted;
         text-style: bold;
         padding-left: 1;
     }
 
     #explorer-pane.focused #explorer-heading,
     #editor-pane.focused #editor-heading {
-        color: #d5a0b5;
+        color: $shiori-accent;
     }
 
     #search {
@@ -138,42 +196,60 @@ class ShioriApp(App[None]):
         height: 3;
         margin: 0 0 1 0;
         border: none;
-        background: #1a1d24;
+        background: $shiori-search-bg;
+    }
+
+    Input > .input--placeholder {
+        color: $shiori-muted;
+        background: transparent;
+        text-style: none;
+    }
+
+    Input > .input--cursor {
+        color: $shiori-fg;
+        background: transparent;
+        text-style: reverse;
     }
 
     #explorer {
         height: 1fr;
+        background: $shiori-base-bg;
         scrollbar-size-vertical: 1;
         scrollbar-size-horizontal: 0;
-        scrollbar-color: #111318;
-        scrollbar-background: #111318;
+        scrollbar-color: $shiori-scrollbar-idle;
+        scrollbar-background: $shiori-base-bg;
     }
 
     #explorer.scrollbar-visible,
     #note-content.scrollbar-visible {
-        scrollbar-color: #747b88;
-        scrollbar-background: #111318;
-        scrollbar-color-hover: #a0a6b1;
-        scrollbar-color-active: #d5a0b5;
+        scrollbar-color: $shiori-scrollbar;
+        scrollbar-background: $shiori-base-bg;
+        scrollbar-color-hover: $shiori-scrollbar-hover;
+        scrollbar-color-active: $shiori-scrollbar-active;
     }
 
     .tree-row {
         height: 1;
         padding: 0 1;
-        color: #c5c8d0;
+        color: $shiori-row;
+        background: $shiori-base-bg;
     }
 
     .tree-row.cursor {
-        background: #282c35;
-        color: #f0e8ed;
+        background: $shiori-selected;
+        color: $shiori-cursor;
     }
 
     .tree-row.open-note {
-        color: #e3b4c5;
+        color: $shiori-open;
+    }
+
+    .tree-row.parent-note {
+        text-style: bold;
     }
 
     .empty-state {
-        color: #777e8b;
+        color: $shiori-muted;
         padding: 0 1;
     }
 
@@ -181,8 +257,8 @@ class ShioriApp(App[None]):
         height: 1;
         min-height: 1;
         border: none;
-        background: #20232b;
-        color: #f0e8ed;
+        background: $shiori-inline-bg;
+        color: $shiori-title;
     }
 
     #note-title {
@@ -190,25 +266,79 @@ class ShioriApp(App[None]):
         margin: 0 0 1 0;
         padding: 0 1;
         border: none;
-        background: transparent;
-        color: #f0e8ed;
+        background: $shiori-editor-bg;
+        color: $shiori-title;
         text-style: bold;
     }
 
     #note-content {
         height: 1fr;
         border: none;
-        background: transparent;
+        background: $shiori-editor-bg;
         padding: 0 1;
-        color: #d9dce3;
+        color: $shiori-content;
         scrollbar-size-vertical: 1;
-        scrollbar-color: #111318;
-        scrollbar-background: #111318;
+        scrollbar-color: $shiori-scrollbar-idle;
+        scrollbar-background: $shiori-editor-bg;
     }
+
+    #note-content .text-area--selection {
+        background: $shiori-selected;
+        color: $shiori-cursor;
+    }
+
+    #note-content .text-area--cursor,
+    #note-content .text-area--cursor-line,
+    #note-content .text-area--cursor-gutter,
+    #note-content .text-area--gutter,
+    #note-content .text-area--matching-bracket {
+        background: $shiori-editor-bg;
+    }
+    #note-content .text-area--cursor { color: $shiori-fg; text-style: reverse; }
+    #note-content .text-area--cursor-gutter,
+    #note-content .text-area--gutter { color: $shiori-muted; }
 
     #note-title:disabled,
     #note-content.-readonly {
-        color: #777e8b;
+        color: $shiori-disabled;
+        /* Keep Classic's original disabled dimming; Kanagawa stays undimmed. */
+        opacity: $shiori-disabled-opacity;
+    }
+
+    /* Kanagawa's solid fallback uses the same dark Wave base across surfaces. */
+    App.kanagawa-solid,
+    App.kanagawa-solid Screen,
+    App.kanagawa-solid #calligraphy-intro,
+    App.kanagawa-solid #panes,
+    App.kanagawa-solid #welcome-layout,
+    App.kanagawa-solid #explorer-pane,
+    App.kanagawa-solid #explorer,
+    App.kanagawa-solid .tree-row,
+    App.kanagawa-solid #editor-pane,
+    App.kanagawa-solid #note-title,
+    App.kanagawa-solid #note-content,
+    App.kanagawa-solid #note-content .text-area--cursor,
+    App.kanagawa-solid #note-content .text-area--cursor-line,
+    App.kanagawa-solid #note-content .text-area--gutter,
+    App.kanagawa-solid #note-content .text-area--cursor-gutter,
+    App.kanagawa-solid #note-content .text-area--matching-bracket {
+        background: #1F1F28;
+    }
+
+    App.kanagawa-solid #key-hints,
+    App.kanagawa-solid Notification,
+    App.kanagawa-solid #search,
+    App.kanagawa-solid #inline-input,
+    App.kanagawa-solid ModalScreen {
+        background: #2A2A37;
+    }
+
+    App.kanagawa-solid #note-content .text-area--selection {
+        background: #2D4F67;
+    }
+
+    App.kanagawa-solid .tree-row.cursor {
+        background: #2D4F67;
     }
     """
 
@@ -217,7 +347,7 @@ class ShioriApp(App[None]):
         Binding("tab", "switch_panel", show=False, priority=True),
         Binding("shift+tab", "focus_title", show=False, priority=True),
         Binding("ctrl+s", "save", show=False, priority=True),
-        Binding("escape", "cancel", show=False, priority=True),
+        Binding("escape", "cancel", show=False),
         Binding("enter", "open_or_confirm", show=False),
         Binding("j", "move_down", show=False),
         Binding("down", "move_down", show=False),
@@ -228,7 +358,7 @@ class ShioriApp(App[None]):
         Binding("g", "vim_g", show=False),
         Binding("G", "move_last", show=False),
         Binding("n", "new_note", show=False),
-        Binding("f", "new_folder", show=False),
+        Binding("s", "new_subnote", show=False),
         Binding("r", "rename_node", show=False),
         Binding("d", "delete_node", show=False),
         Binding("y", "confirm_delete", show=False),
@@ -242,12 +372,36 @@ class ShioriApp(App[None]):
         initial_note_id: str | None = None,
         start_editing: bool = False,
         no_animation: bool = False,
+        show_welcome: bool = False,
     ) -> None:
-        super().__init__()
+        # Textual converts ANSI default backgrounds to its internal dark color
+        # on truecolor terminals unless ANSI colors are preserved. Keep SGR 49
+        # so Ghostty supplies the surface and applies its configured opacity.
+        # SHIORI owns its Kanagawa palette, so suppress NO_COLOR only while
+        # Textual initializes its renderer, then restore the process environment.
+        had_no_color = "NO_COLOR" in os.environ
+        no_color = os.environ.pop("NO_COLOR", None)
+        try:
+            super().__init__(ansi_color=True)
+        finally:
+            if had_no_color:
+                os.environ["NO_COLOR"] = no_color or ""
         self.database: Database = get_database(database_path)
+        self.active_theme = selected_theme()
+        self.terminal_capabilities = TerminalDetector.detect()
+        self.background_mode = kanagawa_background_mode()
+        for theme_name in THEMES:
+            self.register_theme(self._textual_theme(theme_name))
+        self.theme = self.active_theme
+        # Textual's theme watcher disables ANSI mode for every custom theme,
+        # enabling ANSIToTruecolor and painting ansi_default as a dark RGB.
+        # SHIORI uses explicit truecolor foregrounds but needs SGR 49 surfaces.
+        self.ansi_color = self.active_theme == "Kanagawa Wave"
+        self.apply_background_mode(self.background_mode)
         self.initial_note_id = initial_note_id
         self.start_editing = start_editing
         self.no_animation = no_animation
+        self.show_welcome = show_welcome
         self._intro_requested = not no_animation and animation_enabled()
         self._intro_progress = 0.0
         self._intro_elapsed = 0.0
@@ -276,6 +430,7 @@ class ShioriApp(App[None]):
         self.search_active = False
         self.search_query = ""
         self._last_g_at = 0.0
+        self._welcome_transition_pending = False
 
     def run(
         self,
@@ -345,12 +500,19 @@ class ShioriApp(App[None]):
             with Vertical(id="editor-pane"):
                 yield Static("WRITE-UP", id="editor-heading")
                 yield Input(placeholder="Select a note", id="note-title", disabled=True)
-                yield NoteEditor(id="note-content", soft_wrap=True, read_only=True)
+                yield NoteEditor(
+                    id="note-content",
+                    soft_wrap=editor_soft_wrap(),
+                    show_line_numbers=editor_line_numbers(),
+                    read_only=True,
+                )
         yield Static("", id="key-hints")
-        if getattr(self, "_show_intro", False):
+        if getattr(self, "_show_intro", False) and not self.show_welcome:
             yield CalligraphyIntro("", id="calligraphy-intro")
 
     async def on_mount(self) -> None:
+        if self.show_welcome:
+            self._show_intro = False
         self._set_panel("explorer")
         if self.initial_note_id:
             try:
@@ -362,7 +524,10 @@ class ShioriApp(App[None]):
                     ancestor_id = get_node(ancestor_id, db=self.database).parent_id
             except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
                 self._show_error(exc)
-        await self.refresh_explorer()
+        try:
+            await self.refresh_explorer()
+        except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+            self._show_error(exc)
         if self.initial_note_id:
             try:
                 self._load_note(get_note(self.initial_note_id, db=self.database))
@@ -374,12 +539,76 @@ class ShioriApp(App[None]):
                 self._focus_explorer()
         else:
             self._focus_explorer()
+        if self.show_welcome:
+            self.push_screen(WelcomeScreen())
         if getattr(self, "_show_intro", False):
             try:
                 self._intro_timer = self.set_interval(0.06, self._advance_intro)
                 self.query_one("#calligraphy-intro", CalligraphyIntro).render_frame(0, "write")
             except Exception:
                 self.action_skip_intro()
+
+    def apply_theme(self, name: str) -> None:
+        self.active_theme = name if name in THEMES else "Shiori Classic"
+        self.theme = self.active_theme
+        # Custom Textual themes reset this reactive flag in _watch_theme.
+        # Restore it so terminal-default backgrounds survive rendering.
+        self.ansi_color = self.active_theme == "Kanagawa Wave"
+        self.apply_background_mode(self.background_mode)
+
+    def apply_background_mode(self, mode: str) -> None:
+        self.background_mode = mode if mode in {"auto", "transparent", "solid"} else "auto"
+        solid = (
+            self.active_theme == "Kanagawa Wave"
+            and resolve_background_mode(self.background_mode, self.terminal_capabilities) == "solid"
+        )
+        self.set_class(solid, "kanagawa-solid")
+
+    @staticmethod
+    def _textual_theme(name: str) -> Theme:
+        palette = THEMES.get(name, THEMES["Shiori Classic"])
+        return Theme(
+            name=name,
+            primary=palette["accent"],
+            secondary=palette["muted"],
+            accent=palette["accent"],
+            foreground=palette["fg"],
+            background=palette["base_bg"],
+            surface=palette["status_bg"],
+            panel=palette["inline_bg"],
+            variables={
+                "shiori-fg": palette["fg"],
+                "shiori-intro-fg": palette["intro_fg"],
+                "shiori-success": palette["success"],
+                "shiori-warning": palette["warning"],
+                "shiori-error": palette["error"],
+                "shiori-muted": palette["muted"],
+                "shiori-accent": palette["accent"],
+                "shiori-selected": palette["selected"],
+                "shiori-border": palette["border"],
+                "shiori-row": palette["row"],
+                "shiori-cursor": palette["cursor"],
+                "shiori-open": palette["open"],
+                # Kanagawa's editor title follows the same blue accent as the
+                # selected explorer row; Classic keeps its original title color.
+                "shiori-title": (
+                    palette["accent"] if name == "Kanagawa Wave" else palette["title"]
+                ),
+                "shiori-content": palette["content"],
+                "shiori-disabled": palette["disabled"],
+                "shiori-scrollbar": palette["scrollbar"],
+                "shiori-scrollbar-idle": palette["scrollbar_idle"],
+                "shiori-scrollbar-hover": palette["scrollbar_hover"],
+                "shiori-scrollbar-active": palette["scrollbar_active"],
+                "shiori-base-bg": palette["base_bg"],
+                "shiori-status-bg": palette["status_bg"],
+                "shiori-search-bg": palette["search_bg"],
+                "shiori-inline-bg": palette["inline_bg"],
+                "shiori-editor-bg": palette["editor_bg"],
+                "shiori-overlay-bg": palette["overlay_bg"],
+                "shiori-disabled-opacity": str(palette["disabled_opacity"]),
+            },
+        )
 
     def _advance_intro(self) -> None:
         if not self.is_mounted or not getattr(self, "_show_intro", False):
@@ -425,8 +654,11 @@ class ShioriApp(App[None]):
             if getattr(self, "_show_intro", False) and (event.size.width < 44 or event.size.height < 22):
                 self.action_skip_intro()
             width = max(18, min(36, int(event.size.width * 0.27)))
-            self.query_one("#explorer-pane").styles.width = width
-            self._update_key_hints()
+            try:
+                self.screen_stack[0].query_one("#explorer-pane").styles.width = width
+                self._update_key_hints()
+            except NoMatches:
+                pass
 
     def on_descendant_focus(self, event: DescendantFocus) -> None:
         if not self.is_mounted:
@@ -461,19 +693,19 @@ class ShioriApp(App[None]):
             hint = "Enter search  ·  Esc clear"
         elif self._panel == "editor":
             if self._save_error:
-                hint = "Unsaved changes — save failed  ·  Ctrl+S retry  ·  Esc return"
+                hint = "Unsaved changes — save failed  ·  Ctrl+S retry  ·  Esc parent"
             elif self.dirty:
-                hint = "Saving automatically…  ·  Ctrl+S save now  ·  Esc return"
+                hint = "Saving automatically…  ·  Ctrl+S save now  ·  Esc parent"
             else:
-                hint = "Tab explorer  ·  Shift+Tab title  ·  Ctrl+S save  ·  Esc return"
+                hint = "Tab explorer  ·  Shift+Tab title  ·  Ctrl+S save  ·  Esc parent"
         elif self.search_active:
             hint = "j/k move  ·  Enter open  ·  Esc clear search  ·  Tab editor"
         elif self.size.width < 90:
-            hint = "j/k move  ·  Enter open  ·  n new  ·  r rename  ·  d delete  ·  / search  ·  Tab focus"
+            hint = "j/k move  ·  Enter open  ·  n root  ·  s subnote  ·  r rename  ·  d delete  ·  / search"
         elif self.size.width < 120:
-            hint = "j/k move  ·  h/l fold  ·  Enter open  ·  n new  ·  f folder  ·  r rename  ·  d delete  ·  / search  ·  Tab focus"
+            hint = "j/k move  ·  h/l fold  ·  Enter open  ·  n root  ·  s subnote  ·  r rename  ·  d delete  ·  / search"
         else:
-            hint = "j/k move  ·  h/l fold  ·  gg/G jump  ·  Enter open  ·  n note  ·  f folder  ·  r rename  ·  d delete  ·  / search  ·  Tab editor  ·  q quit"
+            hint = "j/k move  ·  h/l fold  ·  gg/G jump  ·  Enter open  ·  n root  ·  s subnote  ·  r rename  ·  d delete  ·  / search  ·  Tab editor  ·  q quit"
         self.query_one("#key-hints", Static).update(hint)
 
     def _focus_explorer(self) -> None:
@@ -499,11 +731,21 @@ class ShioriApp(App[None]):
         self._loading_editor = True
         self.current_note = note
         self.open_note_id = note.id
+        try:
+            path = node_path(note.id, db=self.database).split(" / ", 1)[-1]
+            self.query_one("#editor-heading", Static).update(path)
+        except (ValueError, NoMatches):
+            pass
         title = self.query_one("#note-title", Input)
         content = self.query_one("#note-content", TextArea)
         title.disabled = False
         content.read_only = False
-        title.value = note.title
+        # The editor heading already displays the note title (as the path's last
+        # segment). Do not repeat it in the title input; that renders the title
+        # twice. The title input is left empty so the user can type a new title;
+        # _pending_title retains note.title so autosave/save preserves it.
+        title.value = ""
+        title.placeholder = ""
         content.text = note.content
         self._pending_title = note.title
         self._pending_content = note.content
@@ -566,7 +808,7 @@ class ShioriApp(App[None]):
             inline_insert_at = next((i for i, row in enumerate(rows) if row[0].id == self.inline_node_id), None)
             if inline_insert_at is not None:
                 inline_depth = rows[inline_insert_at][1]
-        elif self.inline_mode in {"create_note", "create_folder"}:
+        elif self.inline_mode == "create_note":
             inline_insert_at, inline_depth = self._inline_position(rows)
 
         for index, (node, depth, has_children, label) in enumerate(rows):
@@ -588,6 +830,8 @@ class ShioriApp(App[None]):
                 classes.append("cursor")
             if node.id == self.open_note_id:
                 classes.append("open-note")
+            if node.kind == "note" and has_children:
+                classes.append("parent-note")
             row_widget = Static(label, classes=" ".join(classes), markup=False)
             row_widget.styles.padding = (0, 1, 0, depth * 2)
             widgets.append(row_widget)
@@ -605,6 +849,88 @@ class ShioriApp(App[None]):
         elif self.cursor_id and self.cursor_id in self.row_widgets:
             self.row_widgets[self.cursor_id].scroll_visible(animate=False)
         self._set_panel(self._panel)
+
+    async def activate_explorer(self) -> None:
+        """Reload the existing explorer when welcome is dismissed."""
+        try:
+            if not self._explorer_matches_database():
+                await self.refresh_explorer(focus_id=self.cursor_id)
+        except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+            self._show_error(exc)
+            return
+        if self.cursor_id is None and self.visible_rows:
+            self.cursor_id = self.visible_rows[0][0].id
+            self._sync_cursor_style()
+        self._focus_explorer()
+
+    def prepare_welcome_transition(self) -> None:
+        """Stop intro overlays before the welcome screen reveals the explorer."""
+        self._welcome_transition_pending = True
+        self._show_intro = False
+        if self._intro_timer is not None:
+            self._intro_timer.stop()
+            self._intro_timer = None
+        try:
+            root_screen = self.screen_stack[0]
+            intro = root_screen.query_one("#calligraphy-intro", CalligraphyIntro)
+            intro.display = False
+        except (NoMatches, IndexError):
+            pass
+
+    async def activate_explorer_from_welcome(self) -> None:
+        try:
+            await self.activate_explorer()
+            if self.cursor_id is None and self.visible_rows:
+                self.cursor_id = self.visible_rows[0][0].id
+                self._sync_cursor_style()
+            self._focus_explorer()
+        finally:
+            self._welcome_transition_pending = False
+
+    def _explorer_matches_database(self) -> bool:
+        """Keep already-laid-out rows mounted when Start has no new data to show.
+
+        The explorer is populated before the welcome screen is pushed. Clearing
+        and remounting identical rows during the screen transition leaves them
+        with zero geometry until Textual's next layout pass, which can expose a
+        blank frame in terminals that don't repaint promptly.
+        """
+        if self.search_active or self.inline_mode or self.expanded_ids:
+            return False
+        explorer = self.screen_stack[0].query_one("#explorer", ExplorerView)
+        nodes = list_nodes(db=self.database, workspace_id=self.workspace_id)
+        children_by_parent: dict[str | None, list[TreeNode]] = {}
+        for node in nodes:
+            children_by_parent.setdefault(node.parent_id, []).append(node)
+        roots = children_by_parent.get(None, [])
+
+        if not roots:
+            children = list(explorer.children)
+            return (
+                len(children) == 1
+                and "empty-state" in children[0].classes
+                and children[0].is_mounted
+                and children[0].size.height > 0
+            )
+
+        if len(self.visible_rows) != len(roots) or len(self.row_widgets) != len(roots):
+            return False
+        if not explorer.is_mounted or explorer.size.width <= 0 or explorer.size.height <= 0:
+            return False
+        for (node, depth, has_children, label), root in zip(self.visible_rows, roots):
+            if (
+                depth != 0
+                or node.id != root.id
+                or node.title != root.title
+                or node.kind != root.kind
+                or has_children != bool(children_by_parent.get(root.id))
+                or label != root.title
+            ):
+                return False
+            widget = self.row_widgets.get(root.id)
+            if widget is None or not widget.is_mounted or widget.size.height <= 0:
+                return False
+        return True
 
     def _inline_position(self, rows: list[tuple[TreeNode, int, bool, str]]) -> tuple[int, int]:
         parent_id = self.inline_parent_id
@@ -625,7 +951,7 @@ class ShioriApp(App[None]):
             placeholder = "Rename"
         else:
             value = ""
-            placeholder = "New folder" if self.inline_mode == "create_folder" else "New note"
+            placeholder = "New note"
         field = Input(value=value, placeholder=placeholder, id="inline-input")
         field.styles.margin = (0, 0, 0, depth * 2)
         return field
@@ -758,8 +1084,6 @@ class ShioriApp(App[None]):
                 return
             if mode == "create_note":
                 parent_id = self.inline_parent_id
-                if parent_id is not None and get_node(parent_id, db=self.database).kind != "folder":
-                    raise ValueError("New notes from the Explorer can be placed inside folders or at workspace root.")
                 note = create_note(
                     value,
                     parent_id=parent_id,
@@ -774,18 +1098,6 @@ class ShioriApp(App[None]):
                 self.cursor_id = note.id
                 await self.refresh_explorer(focus_id=note.id)
                 self._focus_editor()
-            elif mode == "create_folder":
-                folder = create_folder(
-                    value,
-                    parent_id=self.inline_parent_id,
-                    workspace_id=self.workspace_id,
-                    db=self.database,
-                )
-                self.inline_mode = None
-                self.inline_parent_id = None
-                self.cursor_id = folder.id
-                await self.refresh_explorer(focus_id=folder.id)
-                self._focus_explorer()
             elif mode == "rename" and self.inline_node_id:
                 node_id = self.inline_node_id
                 rename_node(node_id, value, db=self.database)
@@ -803,13 +1115,21 @@ class ShioriApp(App[None]):
         self.run_worker(self.save_editor(), exclusive=True)
 
     @on(Input.Changed, "#note-title")
-    def title_changed(self) -> None:
-        if not self._loading_editor and self.open_note_id:
+    def title_changed(self, event: Input.Changed) -> None:
+        if (
+            not self._loading_editor
+            and self.open_note_id
+            and event.value != self._pending_title
+        ):
             self._mark_editor_dirty()
 
     @on(TextArea.Changed)
-    def content_changed(self) -> None:
-        if not self._loading_editor and self.open_note_id:
+    def content_changed(self, event: TextArea.Changed) -> None:
+        if (
+            not self._loading_editor
+            and self.open_note_id
+            and event.text_area.text != self._pending_content
+        ):
             self._mark_editor_dirty()
 
     def _cancel_autosave_timer(self) -> None:
@@ -818,15 +1138,40 @@ class ShioriApp(App[None]):
             self._autosave_timer = None
 
     def _mark_editor_dirty(self) -> None:
-        self.dirty = True
-        self._edit_revision += 1
-        self._save_error = None
-        self._pending_title = self.query_one("#note-title", Input).value
-        self._pending_content = self.query_one("#note-content", TextArea).text
+        self._capture_editor_snapshot(force_revision=True)
         self._cancel_autosave_timer()
         if self.is_mounted and not self._shutting_down:
             self._autosave_timer = self.set_timer(self.AUTOSAVE_DELAY, self._start_autosave)
             self._update_key_hints()
+
+    def _capture_editor_snapshot(self, *, force_revision: bool = False) -> None:
+        """Copy live values before saving, even if Textual's Changed is queued.
+
+        Widget change messages are delivered through Textual's message pump. A
+        save, note switch, or shutdown can run before that message is handled,
+        leaving the pending snapshot behind the actual editor contents.
+        """
+        if self._loading_editor or not self.open_note_id or not self.is_mounted:
+            return
+        try:
+            title_value = self.query_one("#note-title", Input).value
+            content_value = self.query_one("#note-content", TextArea).text
+        except NoMatches:
+            # Textual may dispatch App.on_unmount after detaching its children.
+            # The pending snapshot remains available for this best-effort flush.
+            return
+        changed = content_value != self._pending_content
+        # The title field is intentionally blank until the user edits it; blank
+        # therefore means preserve the title currently stored in pending state.
+        if title_value and title_value != self._pending_title:
+            self._pending_title = title_value
+            changed = True
+        if content_value != self._pending_content:
+            self._pending_content = content_value
+        if changed or force_revision:
+            self.dirty = True
+            self._edit_revision += 1
+            self._save_error = None
 
     def _start_autosave(self) -> None:
         self._autosave_timer = None
@@ -844,6 +1189,7 @@ class ShioriApp(App[None]):
         """Persist the latest editor snapshot without allowing older writes to win."""
         self._cancel_autosave_timer()
         async with self._save_lock:
+            self._capture_editor_snapshot()
             while self.dirty and self.open_note_id:
                 note_id = self.open_note_id
                 revision = self._edit_revision
@@ -864,6 +1210,7 @@ class ShioriApp(App[None]):
 
                 if self.open_note_id == note_id:
                     self.current_note = saved_note
+                    self._capture_editor_snapshot()
                 if self.open_note_id == note_id and self._edit_revision == revision:
                     self.dirty = False
                     self._save_error = None
@@ -942,6 +1289,11 @@ class ShioriApp(App[None]):
         self.run_worker(self.save_editor(), exclusive=True)
 
     async def action_cancel(self) -> None:
+        if self._welcome_transition_pending:
+            return
+        if self.show_welcome and len(self.screen_stack) > 1:
+            self.pop_screen()
+            return
         if self.pending_delete_id:
             self.pending_delete_id = None
             self._update_explorer_heading()
@@ -957,6 +1309,27 @@ class ShioriApp(App[None]):
             self.search_active = False
             self.search_query = ""
             self.run_worker(self.refresh_explorer(), exclusive=True)
+            self._focus_explorer()
+            return
+        node = None
+        if self._panel == "editor" and self.open_note_id:
+            if not await self._flush_pending_changes():
+                return
+            node = get_node(self.open_note_id, db=self.database)
+        elif self._panel == "explorer":
+            node = self._active_node()
+
+        if node and node.parent_id:
+            parent = get_node(node.parent_id, db=self.database)
+            if self.search_active:
+                self.search_active = False
+                self.search_query = ""
+                self.query_one("#search", Input).display = False
+            if node.kind == "note" and parent.kind == "note":
+                await self.open_note(parent.id)
+                return
+            self.cursor_id = parent.id
+            await self.refresh_explorer(focus_id=parent.id)
             self._focus_explorer()
             return
         if self._panel == "editor" and await self._flush_pending_changes():
@@ -978,16 +1351,40 @@ class ShioriApp(App[None]):
             return
         self.run_worker(self.begin_inline_create("create_note"), exclusive=True)
 
-    def action_new_folder(self) -> None:
+    def action_new_subnote(self) -> None:
         if self.inline_mode or self.pending_delete_id:
             return
-        self.run_worker(self.begin_inline_create("create_folder"), exclusive=True)
+        node = self._active_node()
+        if node is None and self._panel == "editor" and self.open_note_id:
+            try:
+                node = get_node(self.open_note_id, db=self.database)
+            except ValueError:
+                node = None
+        if node is None or node.kind != "note":
+            self.notify("Select or open a note before creating a subnote.", severity="warning")
+            return
+        self.run_worker(self.begin_inline_subnote(node.id), exclusive=True)
+
+    async def begin_inline_subnote(self, parent_id: str) -> None:
+        if not await self._flush_pending_changes():
+            return
+        parent = get_node(parent_id, db=self.database)
+        self.workspace_id = parent.workspace_id
+        self.search_active = False
+        self.search_query = ""
+        self.query_one("#search", Input).display = False
+        self.inline_mode = "create_note"
+        self.inline_node_id = None
+        self.inline_parent_id = parent.id
+        self.expanded_ids.add(parent.id)
+        await self.refresh_explorer(focus_id=parent.id)
 
     async def begin_inline_create(self, mode: str) -> None:
         if not await self._flush_pending_changes():
             return
         node = self._active_node()
-        parent_id = self._creation_parent_id(node)
+        # `n` has one meaning everywhere: a new root-level note.
+        parent_id = None
         if node:
             self.workspace_id = node.workspace_id
         self.search_active = False
@@ -999,20 +1396,6 @@ class ShioriApp(App[None]):
         if parent_id:
             self.expanded_ids.add(parent_id)
         await self.refresh_explorer()
-
-    def _creation_parent_id(self, node: TreeNode | None) -> str | None:
-        """Place TUI-created notes in a folder or at workspace root, never under a note."""
-        if node is None:
-            return None
-        if node.kind == "folder":
-            return node.id
-        ancestor_id = node.parent_id
-        while ancestor_id:
-            ancestor = get_node(ancestor_id, db=self.database)
-            if ancestor.kind == "folder":
-                return ancestor.id
-            ancestor_id = ancestor.parent_id
-        return None
 
     def action_rename_node(self) -> None:
         node = self._active_node()
@@ -1045,7 +1428,7 @@ class ShioriApp(App[None]):
             node = get_node(self.pending_delete_id, db=self.database)
             count = max(0, len(descendants(node.id, db=self.database)) - 1)
             nested = f" + {count} nested" if count else ""
-            heading.update(f"Delete {node.title}{nested}? Enter/y confirms · Esc cancels")
+            heading.update(f"Delete {node.title}{nested}? Children must be removed first · Enter/y confirms · Esc cancels")
         except (ValueError, OSError, RuntimeError, sqlite3.Error):
             heading.update("Delete this item? Enter/y confirms · Esc cancels")
         self._update_key_hints()
@@ -1059,13 +1442,12 @@ class ShioriApp(App[None]):
         if not node_id:
             return
         try:
-            removed_ids = {node.id for node in descendants(node_id, db=self.database)}
-            if self.open_note_id in removed_ids and not await self._flush_pending_changes():
+            if self.open_note_id == node_id and not await self._flush_pending_changes():
                 return
             self.pending_delete_id = None
             self._update_explorer_heading()
             delete_node(node_id, db=self.database)
-            if self.open_note_id in removed_ids:
+            if self.open_note_id == node_id:
                 self._cancel_autosave_timer()
                 self.open_note_id = None
                 self.current_note = None

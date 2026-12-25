@@ -1,4 +1,4 @@
-"""Persistent, read-only UI preferences (users edit this TOML file)."""
+"""Persistent UI preferences stored in the user's TOML config file."""
 
 from __future__ import annotations
 
