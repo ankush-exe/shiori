@@ -9,7 +9,8 @@ import pytest
 from shiori.core.notes import create_note, get_note, list_notes
 from shiori.core.tree import create_folder, list_nodes
 from shiori.tui.app import NoteEditor, ShioriApp
-from shiori.tui.welcome import THEMES
+from shiori.tui.terminal import TerminalDetector
+from shiori.tui.welcome import THEMES, save_ui_setting
 from textual.app import App
 from textual.widgets import Input, Static, TextArea
 import shiori.tui.app as tui_app
@@ -81,8 +82,9 @@ def test_tui_escape_cancels_inline_note_creation(db):
     assert list_notes(db=db) == []
 
 
-def test_subnote_shortcut_creates_nested_notes_and_escape_returns_upward(db):
+def test_subnote_shortcut_creates_nested_notes_and_escape_returns_upward(db, monkeypatch):
     parent = create_note("Development", db=db)
+    monkeypatch.setattr(ShioriApp, "AUTOSAVE_DELAY", 10)
 
     async def exercise():
         app = ShioriApp(database_path=db.path, initial_note_id=parent.id)
@@ -103,8 +105,9 @@ def test_subnote_shortcut_creates_nested_notes_and_escape_returns_upward(db):
             assert grandchild_id is not None and get_note(grandchild_id, db=db).parent_id == child_id
             app.query_one("#note-content", TextArea).text = "nested autosave"
             await pilot.press("ctrl+s")
-            await pilot.pause()
-            assert get_note(grandchild_id, db=db).content == "nested autosave"
+            async with asyncio.timeout(2):
+                while get_note(grandchild_id, db=db).content != "nested autosave":
+                    await pilot.pause(0.02)
 
             await pilot.press("escape")
             await pilot.pause()
@@ -140,9 +143,14 @@ def test_subnote_requires_a_selected_note_and_folder_creation_binding_is_absent(
     assert "background: #1F1F28" in ShioriApp.CSS
 
 
-def test_terminal_default_background_reaches_root_screen_and_editor(db):
+def test_terminal_default_background_reaches_root_screen_and_editor(db, tmp_path, monkeypatch):
     note = create_note("Selected note", db=db)
     no_color_before = os.environ.get("NO_COLOR")
+    config = tmp_path / "config.toml"
+    monkeypatch.setattr("shiori.tui.welcome.config_path", lambda: config)
+    capabilities = TerminalDetector.detect({"TERM": "xterm-ghostty"})
+    monkeypatch.setattr("shiori.tui.app.TerminalDetector.detect", lambda: capabilities)
+    save_ui_setting("kanagawa_background_mode", "transparent")
 
     async def exercise():
         app = ShioriApp(
@@ -218,9 +226,10 @@ def test_tui_inline_folder_and_note_rename(db):
     assert get_note(note_id, db=db).path == "Workspace / Programming / Python"
 
 
-def test_new_note_from_nested_note_does_not_nest_under_another_note(db):
+def test_new_note_from_nested_note_does_not_nest_under_another_note(db, monkeypatch):
     parent = create_note("Parent note", db=db)
     child = create_note("Nested note", "before save", parent_id=parent.id, db=db)
+    monkeypatch.setattr(ShioriApp, "AUTOSAVE_DELAY", 10)
 
     async def exercise():
         app = ShioriApp(database_path=db.path)
@@ -233,7 +242,9 @@ def test_new_note_from_nested_note_does_not_nest_under_another_note(db):
 
             app.query_one("#note-content", TextArea).text = "saved before making another note"
             await pilot.press("ctrl+s")
-            await pilot.pause()
+            async with asyncio.timeout(2):
+                while get_note(child.id, db=db).content != "saved before making another note":
+                    await pilot.pause(0.02)
             assert app._panel == "editor"
             await pilot.press("tab")
             await pilot.press("n")
@@ -502,11 +513,21 @@ def test_autosave_debounces_rapid_typing_and_saves_final_content(db, monkeypatch
         app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
         async with app.run_test(size=(100, 32)) as pilot:
             app.query_one("#note-content", TextArea).text = "rapid typing"
-            await pilot.pause(0.04)
+            await pilot.pause(0.02)
             assert writes == []
+            app.query_one("#note-content", TextArea).text = "rapid typing final"
+            await pilot.pause(0.02)
+            assert writes == []
+            async with asyncio.timeout(2):
+                while (
+                    get_note(note.id, db=db).content != "rapid typing final"
+                    or app.dirty
+                ):
+                    await pilot.pause(0.02)
+            assert get_note(note.id, db=db).content == "rapid typing final"
+            assert writes == ["rapid typing final"]
             await pilot.pause(0.2)
-            assert get_note(note.id, db=db).content == "rapid typing"
-            assert writes == ["rapid typing"]
+            assert writes == ["rapid typing final"]
 
     asyncio.run(exercise())
 

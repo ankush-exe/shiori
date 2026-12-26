@@ -3,6 +3,7 @@ import sqlite3
 import tomllib
 
 from shiori.tui.app import ShioriApp
+from shiori.tui.terminal import TerminalDetector
 from shiori.tui.welcome import (
     InfoScreen,
     WelcomeScreen,
@@ -153,10 +154,13 @@ def test_theme_switch_applies_and_persists_config(db, tmp_path, monkeypatch):
     path = tmp_path / "config.toml"
     monkeypatch.setattr("shiori.tui.welcome.config_path", lambda: path)
     save_theme("Shiori Classic")
+    save_ui_setting("kanagawa_background_mode", "transparent")
     assert selected_theme() == "Shiori Classic"
     assert tomllib.loads(path.read_text())["ui"]["theme"] == "Shiori Classic"
 
     async def exercise():
+        capabilities = TerminalDetector.detect({"TERM": "xterm-ghostty"})
+        monkeypatch.setattr("shiori.tui.app.TerminalDetector.detect", lambda: capabilities)
         app = ShioriApp(database_path=db.path, show_welcome=True, no_animation=True)
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("down", "enter", "up", "enter")

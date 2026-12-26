@@ -45,11 +45,18 @@ def test_transparent_solid_and_classic_backgrounds(db):
     asyncio.run(exercise())
 
 
-def test_auto_uses_solid_for_unknown_terminal(db):
+def test_auto_uses_solid_for_unknown_terminal(db, monkeypatch, tmp_path):
+    config = tmp_path / "config.toml"
+    monkeypatch.setattr("shiori.tui.welcome.config_path", lambda: config)
+    for name in ("TERM_PROGRAM", "GHOSTTY_RESOURCES_DIR", "KITTY_WINDOW_ID", "WEZTERM_PANE", "WT_SESSION"):
+        monkeypatch.delenv(name, raising=False)
+    capabilities = TerminalDetector.detect({"TERM": "unknown-test-term"})
+    monkeypatch.setattr("shiori.tui.app.TerminalDetector.detect", lambda: capabilities)
+    save_ui_setting("kanagawa_background_mode", "auto")
+
     async def exercise():
         app = ShioriApp(database_path=db.path, no_animation=True)
         async with app.run_test(size=(90, 28)) as pilot:
-            app.terminal_capabilities = TerminalDetector.detect({"TERM_PROGRAM": "UnknownTerm"})
             app.apply_theme("Kanagawa Wave")
             app.apply_background_mode("auto")
             await pilot.pause()
@@ -93,8 +100,13 @@ def test_themes_screen_is_compact_and_keeps_kanagawa_background_control(db, monk
     asyncio.run(exercise())
 
 
-def test_every_theme_updates_all_primary_surfaces_immediately(db):
+def test_every_theme_updates_all_primary_surfaces_immediately(db, tmp_path, monkeypatch):
     note = create_note("Theme surface", "body", db=db)
+    config = tmp_path / "config.toml"
+    monkeypatch.setattr("shiori.tui.welcome.config_path", lambda: config)
+    capabilities = TerminalDetector.detect({"TERM": "xterm-ghostty"})
+    monkeypatch.setattr("shiori.tui.app.TerminalDetector.detect", lambda: capabilities)
+    save_ui_setting("kanagawa_background_mode", "transparent")
 
     async def exercise():
         app = ShioriApp(
@@ -120,6 +132,7 @@ def test_every_theme_updates_all_primary_surfaces_immediately(db):
                 if name == "Kanagawa Wave":
                     assert root.query_one("#panes").styles.background.ansi == -1
                     assert root.query_one("#note-content").styles.background.ansi == -1
+                    assert root.query_one("#search").styles.background.ansi == -1
                 else:
                     assert root.query_one("#panes").styles.background.hex == palette["base_bg"].upper()
                     assert root.query_one("#key-hints").styles.background.hex == palette["status_bg"].upper()
