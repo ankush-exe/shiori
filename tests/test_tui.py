@@ -649,24 +649,52 @@ def test_select_all_binding_is_scoped_to_note_editor(db):
 
 def test_scrollbars_are_narrow_transient_and_still_scroll(db, monkeypatch):
     note = create_note("Long", "\n".join(f"line {n}" for n in range(100)), db=db)
-    monkeypatch.setattr(NoteEditor, "SCROLLBAR_HIDE_DELAY", 0.08)
+
+    class HideTimer:
+        def __init__(self, delay, callback):
+            self.delay = delay
+            self.callback = callback
+            self.stopped = False
+
+        def stop(self):
+            self.stopped = True
 
     async def exercise():
         app = ShioriApp(database_path=db.path, initial_note_id=note.id, start_editing=True)
         async with app.run_test(size=(80, 16)) as pilot:
             editor = app.query_one("#note-content", NoteEditor)
+            timers = []
+            set_timer = editor.set_timer
+
+            def capture_hide_timer(delay, callback=None, **kwargs):
+                if callback != editor._hide_scrollbar:
+                    return set_timer(delay, callback, **kwargs)
+                timer = HideTimer(delay, callback)
+                timers.append(timer)
+                return timer
+
+            monkeypatch.setattr(editor, "set_timer", capture_hide_timer)
             assert editor.styles.scrollbar_size_vertical == 1
             assert "scrollbar-visible" not in editor.classes
             editor.scroll_to(y=50, animate=False, force=True)
             await pilot.pause()
             assert editor.scroll_y > 0
             assert "scrollbar-visible" in editor.classes
-            await pilot.pause(0.15)
+            assert len(timers) == 1
+            assert timers[-1].delay == editor.SCROLLBAR_HIDE_DELAY == 1.0
+            editor.scroll_to(y=40, animate=False, force=True)
+            assert len(timers) == 2
+            assert timers[0].stopped
+            assert not timers[1].stopped
+            assert "scrollbar-visible" in editor.classes
+            timers[-1].callback()
             assert "scrollbar-visible" not in editor.classes
             editor.scroll_to(y=25, animate=False, force=True)
             assert "scrollbar-visible" in editor.classes
+            assert len(timers) == 3
             editor.scroll_to(y=0, animate=False, force=True)
             assert editor.scroll_y == 0
+            assert timers[2].stopped
 
     asyncio.run(exercise())
 
